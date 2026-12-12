@@ -66,7 +66,7 @@ Client connects to the already-running service specified by `MODEL_API_URL` and 
 
 ### Control it from your phone: Lumine2 Console
 
-The console is a web page for running the client without the terminal: start, pause, resume and stop the agent, change its task, and see what it does. It shows the frame the model saw with the keys and mouse movement it played, its thoughts, every step with its six action slices, and the step time split into prefill, decode and network.
+The console is a web page for running the client without the terminal: start, pause, resume and stop the agent, change its task or its game prompt, and see what it does. It shows the frame the model saw with the keys and mouse movement it played, its thoughts, every step with its six action slices, and the step time split into prefill, decode and network.
 
 ```powershell
 .\console.cmd --server "http://127.0.0.1:8000/v1/chat/completions"
@@ -75,6 +75,8 @@ The console is a web page for running the client without the terminal: start, pa
 Run it from `client/` on the game PC, then open the address it prints (port 8790) on a phone or any browser on your network. `console.cmd` asks for administrator rights like the client, installs the client on first use, and allows TCP 8790 from the local network and Tailscale in Windows Firewall. `--server` is remembered in `console.json`; without it the console uses `MODEL_API_URL` from `.env`. On iPhone, Share → Add to Home Screen opens it as a full-screen app.
 
 To play another game, open Settings → Add Game…, give it a name, pick its program from the windows open on the PC and list its controls one per line (`Jump: Space`); the page flags keys the model can't press. Tap ⓘ next to a built-in English game to see its controls or save an editable copy, for example to match your own key bindings. Custom games are saved in `games/` next to `config.json`.
+
+To steer how Lumine2 plays, tap Edit Game Prompt… under the task. The page shows the whole prompt the model reads for the current game, built-in or custom; add rules, tips or strategies in plain sentences, for example with Add a Tips Section. The edited prompt is kept in `games/prompts/<game>.txt`, applies from the next start (Save and Restart does both while it plays), and Restore Original Prompt deletes it. The command-line client reads it too.
 
 Pause releases every key and mouse button and keeps the model's memory, so Resume carries on. A new task restarts the agent with a fresh memory. Ctrl+F12 on the game PC still stops it. To try the page without a game, `python -m lumine2_client.console --demo <folder of screenshots>` replays images and sends no input. The console has no login: anyone who can reach port 8790 can control the game, so keep it on your own network.
 
