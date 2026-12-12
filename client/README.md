@@ -37,7 +37,7 @@ Continue after `Client installation complete` appears.
 
 ### 1.2 Prepare Your Game
 
-Choose a game with an existing system prompt in [prompts/games/](prompts/games/). For another game, first write its `prompts/games/<game>.txt`; see [adding a game](docs/CONFIGURATION.md#prompts) for the format.
+Choose a game with an existing system prompt in [prompts/games/](prompts/games/): Genshin Impact, Cyberpunk 2077, Marvel's Spider-Man 2 and Hollow Knight (`hollow_knight_en`, keyboard defaults). For any other game, add it in the console (Settings → Add Game…) with its name, program and controls, or save `games/<name>_en.json` by hand; see [custom games](docs/CONFIGURATION.md#custom-games). You can also write a full `prompts/games/<game>.txt`; see [adding a game](docs/CONFIGURATION.md#prompts) for the format.
 
 Start Server using the [root guide](../README.md#server-setup). Open your game and enter a playable scene. You can save the task and game process name in [config.json](config.json) beforehand.
 
@@ -73,6 +73,8 @@ The console is a web page for running the client without the terminal: start, pa
 ```
 
 Run it from `client/` on the game PC, then open the address it prints (port 8790) on a phone or any browser on your network. `console.cmd` asks for administrator rights like the client, installs the client on first use, and allows TCP 8790 from the local network and Tailscale in Windows Firewall. `--server` is remembered in `console.json`; without it the console uses `MODEL_API_URL` from `.env`. On iPhone, Share → Add to Home Screen opens it as a full-screen app.
+
+To play another game, open Settings → Add Game…, give it a name, pick its program from the windows open on the PC and list its controls one per line (`Jump: Space`); the page flags keys the model can't press. Tap ⓘ next to a built-in English game to see its controls or save an editable copy, for example to match your own key bindings. Custom games are saved in `games/` next to `config.json`.
 
 Pause releases every key and mouse button and keeps the model's memory, so Resume carries on. A new task restarts the agent with a fresh memory. Ctrl+F12 on the game PC still stops it. To try the page without a game, `python -m lumine2_client.console --demo <folder of screenshots>` replays images and sends no input. The console has no login: anyone who can reach port 8790 can control the game, so keep it on your own network.
 
@@ -132,6 +134,7 @@ client/
 │   ├── cli.py                Arguments, prompt assembly, placeholder replacement and startup
 │   ├── paths.py              Configuration and resource paths
 │   ├── config.py             Read, validate and apply config.json
+│   ├── games.py              Custom games: games/<name>_en.json and the shared prompt template
 │   ├── step_log.py           Asynchronous JSONL logging
 │   ├── console/              Lumine2 Console: web UI (app.py), demo game (demo.py), page (static/)
 │   ├── model/
@@ -148,7 +151,8 @@ client/
 │       ├── linux_input.py      Linux: uinput virtual keyboard and mouse
 │       ├── linux_capture.py    Linux: portal/PipeWire and X11 capture through GStreamer
 │       └── linux_x11.py        Linux: X11/XWayland window lookup through libX11
-├── prompts/          Game prompts and mode endings
+├── prompts/          Game prompts, mode endings and the custom game template
+├── games/            Custom games (created by the console; not in git)
 ├── config.json       User configuration
 ├── docs/             Installation and configuration
 ├── tests/            Package and installer tests
