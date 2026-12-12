@@ -156,7 +156,7 @@ def game_details(game, games):
 
     section = read_config(None, games)["games"].get(game, {})
     return dict(details, game=game, custom=False, process_name=section.get("process_name", ""),
-                instruction=game_instructions([game]).get(game, ""))
+                instruction=game_instructions(games).get(game, ""))
 
 
 # Windows that are never games, left out of the program picker.
@@ -298,21 +298,62 @@ class Hub:
             return {"run": self.run, "steps": list(self.steps.values()), "logs": list(self.logs)}
 
 
+class TerminalWriter:
+    """Write to the terminal from a background thread.
+
+    A Windows console window stops every write to it while text is selected
+    in it (QuickEdit), until Esc. Writing directly would freeze the agent
+    mid-step; this way only the terminal falls behind, and output that piles
+    up meanwhile is dropped."""
+
+    MAX_PENDING = 2000
+
+    def __init__(self, stream):
+        self.stream = stream
+        self.pending = queue.Queue(self.MAX_PENDING)
+        self.dropped = 0
+        threading.Thread(target=self._drain, name="lumine2-console-terminal", daemon=True).start()
+
+    def write(self, text):
+        if self.stream is None or not text:
+            return len(text or "")
+        try:
+            self.pending.put_nowait(text)
+        except queue.Full:
+            self.dropped += 1
+        return len(text)
+
+    def flush(self):
+        pass  # the writer flushes after every write
+
+    def _drain(self):
+        while True:
+            text = self.pending.get()
+            if self.dropped:
+                text = f"[{self.dropped} lines not shown here while the window was paused]\n" + text
+                self.dropped = 0
+            try:
+                self.stream.write(text)
+                self.stream.flush()
+            except Exception:
+                pass
+
+    def __getattr__(self, name):
+        return getattr(self.stream, name)
+
+
 class LogTee:
     """Copy the agent's console output to the page, line by line."""
 
     def __init__(self, stream, hub):
-        self.stream = stream
+        self.stream = stream if isinstance(stream, TerminalWriter) or stream is None else TerminalWriter(stream)
         self.hub = hub
         self.buffer = ""
         self.lock = threading.Lock()
 
     def write(self, text):
         if self.stream is not None:
-            try:
-                self.stream.write(text)
-            except Exception:
-                pass
+            self.stream.write(text)
         with self.lock:
             self.buffer += text
             lines = self.buffer.split("\n")
@@ -324,11 +365,7 @@ class LogTee:
         return len(text)
 
     def flush(self):
-        if self.stream is not None:
-            try:
-                self.stream.flush()
-            except Exception:
-                pass
+        pass  # TerminalWriter flushes as it writes
 
     def __getattr__(self, name):
         return getattr(self.stream, name)
@@ -1069,6 +1106,8 @@ def main(argv=None):
 
     hub = Hub()
     sys.stdout = LogTee(sys.stdout, hub)
+    if sys.stderr is not None:
+        sys.stderr = TerminalWriter(sys.stderr)
     session = Session(hub, settings, games, demo_frames=options.demo)
     console = Console(session, hub)
     Handler.console = console
