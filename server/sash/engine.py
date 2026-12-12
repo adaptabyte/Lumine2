@@ -6,6 +6,7 @@ from sash.kernels import triton_jit_guard as _triton_jit_guard
 _triton_jit_guard.install_hooks()
 
 import json
+import os
 import sys, gc
 import torch
 from sash.diagnostics import spec_diag
@@ -55,6 +56,8 @@ from sash.kernels.decode_gemm_bk import (
 from sash.kernels.kv_backend import make_kv_backend
 from sash.kernels.pinned_embed import PinnedBF16Embedding, embed_lookup_pinned_bf16
 from sash.kernels.tp2_p2p import (
+    DeferredRawMM,
+    RowParInput,
     get_tp_ctx,
     get_tp_rank,
     get_tp_size,
@@ -63,6 +66,7 @@ from sash.kernels.tp2_p2p import (
     vit_fc1_slice,
 )
 from sash.kernels.sm89_fp8_gemm import SM89_F16ACC_WEIGHT_MAX, sm89_fp8_gemm
+from sash.kernels.sm120_bs_gemm import bs_fp8_gemm, bs_gemm_ok, enabled_for_device as _bs_enabled_for_device
 from sash.kernels.vit_fp8 import vit_blocks_forward_fp8
 
 MODEL_PATH = config.get_str("MODEL_PATH") or ""
@@ -195,6 +199,8 @@ _ARCH_PROFILE = get_arch_profile(DEVICE)
 _USE_FAST_ACCUM = _ARCH_PROFILE.use_fast_accum
 _SUPPORTS_FP8_MM = _ARCH_PROFILE.supports_fp8_mm
 _USE_SM89_FP16_ACCUM = _ARCH_PROFILE.sm89_fp16_accum
+# SM120: FP32-accumulate FP8 GEMM on the full-rate block-scaled MMA (SM120_BS_GEMM=0 disables).
+_USE_BS_GEMM = _bs_enabled_for_device(DEVICE)
 _W_FP8MAX = SM89_F16ACC_WEIGHT_MAX if _USE_SM89_FP16_ACCUM else _FP8MAX
 
 
@@ -301,6 +307,8 @@ def _use_tens_f32_fp8(M: int, K: int, N: int) -> bool:
     return M >= 64 and not (K == 4096 and N == 10304)
 
 def _fp8_mm_raw(x2d, w_fp8):
+    if _USE_BS_GEMM and bs_gemm_ok(x2d.shape[0], x2d.shape[1], w_fp8.shape[0]):
+        return bs_fp8_gemm(x2d, w_fp8)
     if _USE_SM89_FP16_ACCUM and x2d.is_cuda and w_fp8.shape[1] % 16 == 0:
         return sm89_fp8_gemm(
             x2d, None, w_fp8, None,
@@ -328,6 +336,8 @@ def _fp8_linear_or_raw(x_fp8, scale_a, w_fp8, scale_s, raw_ok: bool = False):
             apply_scale=True, sa_is_scalar=False, sb_is_scalar=False, out_dtype=DTYPE,
         ).reshape(*shape[:-1], N)
     if _use_tens_f32_fp8(M, K, N) and scale_a.numel() == M and scale_s.numel() == N:
+        if not raw_ok and _USE_BS_GEMM and bs_gemm_ok(M, K, N):
+            return bs_fp8_gemm(x2d, w_fp8, scale_a, scale_s, out_dtype=DTYPE).reshape(*shape[:-1], N)
         raw = _fp8_mm_raw(x2d, w_fp8)
         if raw_ok:
             return raw, scale_a, scale_s
@@ -588,6 +598,16 @@ def load_weights(path, tp_rank: int | None = None, tp_size: int | None = None):
         return fp8_quant_w(slice0(sd[key]).to(DTYPE).to(DEVICE))
     def q_col_shard(key):
         return fp8_quant_w(slice1(sd[key]).to(DTYPE).to(DEVICE))
+    # TP2 all-gather of the o_proj / out_proj input (SM120, P2P transport): each rank
+    # also holds the peer's K-half of those weights, quantised exactly as the peer does.
+    ag_rowpar = (tp_size == 2 and _USE_BS_GEMM
+                 and config.get_str("TP2_TRANSPORT").strip().lower() != "shm"
+                 and os.environ.get("TP2_AG_ROWPAR", "1") != "0")
+    def q_col_shard_peer(key):
+        x = sd[key]
+        n = x.shape[1] // tp_size
+        pr = 1 - tp_rank
+        return fp8_quant_w(x[:, pr * n : (pr + 1) * n].contiguous().to(DTYPE).to(DEVICE))
 
     w        = W()
     w.tp_rank = tp_rank
@@ -638,6 +658,8 @@ def load_weights(path, tp_rank: int | None = None, tp_size: int | None = None):
             lw.qkv_fp8 = torch.cat([q_fp8, k_fp8, v_fp8], dim=0)
             lw.qkv_s   = torch.cat([q_s,   k_s,   v_s  ], dim=1)
             lw.o_fp8, lw.o_s = q_col_shard(ap + "o_proj.weight")
+            if ag_rowpar:
+                lw.o_fp8_peer, lw.o_s_peer = q_col_shard_peer(ap + "o_proj.weight")
             lw.qn = t(ap + "q_norm.weight")
             lw.kn = t(ap + "k_norm.weight")
         else:
@@ -659,6 +681,8 @@ def load_weights(path, tp_rank: int | None = None, tp_size: int | None = None):
             lw.in_s   = torch.cat([qkv_s,   z_s,   b_s,   a_s  ], dim=1)
             lw.in_split = (qkv_fp8.shape[0], z_fp8.shape[0], b_fp8.shape[0])
             lw.out_fp8, lw.out_s  = q_col_shard(dp + "out_proj.weight")
+            if ag_rowpar:
+                lw.out_fp8_peer, lw.out_s_peer = q_col_shard_peer(dp + "out_proj.weight")
         w.layers.append(lw)
 
     # MTP head (FP8 projections, BF16 norms; attn & MLP sharded identically to trunk)
@@ -767,6 +791,11 @@ class Req:
         self.rope_pos = 0
 
 # ── prefill helpers ───────────────────────────────────────────────────────────
+def _ag_rowpar_ok(ex, lw, peer_attr, M, K):
+    tp_ctx = getattr(ex, "tp_ctx", None)
+    return (_USE_BS_GEMM and tp_ctx is not None and hasattr(lw, peer_attr)
+            and getattr(tp_ctx, "ag_rowpar_ok", None) is not None and tp_ctx.ag_rowpar_ok(M, K))
+
 def attn_prefill(h_fp8, sa, lw, ex, i, rope_cos, rope_sin, kv_start, return_scaled: bool = False):
     """kv_start: host-side cache offset for this chunk (== req.pos, prefill is eager)."""
     B, T, _ = h_fp8.shape
@@ -782,6 +811,8 @@ def attn_prefill(h_fp8, sa, lw, ex, i, rope_cos, rope_sin, kv_start, return_scal
     k4 = k.view(B, T, LOCAL_KV_HEADS, HEAD_DIM)
     out = ex.kv_backend.prefill_attn(ex, i, q4, k4, v, kv_start)
     out_fp8, sa2 = fused_sigmoid_mul_fp8(out.reshape(B, T, -1), gate.view(B, T, -1))
+    if return_scaled and _ag_rowpar_ok(ex, lw, "o_fp8_peer", B * T, out_fp8.shape[-1]):
+        return RowParInput(out_fp8, sa2, lw.o_fp8, lw.o_s, lw.o_fp8_peer, lw.o_s_peer)
     return _fp8_linear_or_raw(out_fp8, sa2, lw.o_fp8, lw.o_s, raw_ok=return_scaled)
 
 def dn_prefill(h_fp8, sa, lw, ex, i, return_scaled: bool = False):
@@ -820,6 +851,9 @@ def dn_prefill(h_fp8, sa, lw, ex, i, return_scaled: bool = False):
     z4d   = z.view(B, T, LOCAL_DN_VAL_HEADS, DN_DIM)
     gated_fp8, sa2 = fused_rms_norm_gated_fp8(out.reshape(B * T, LOCAL_DN_VAL_HEADS, DN_DIM),
                                                z4d.reshape(B * T, LOCAL_DN_VAL_HEADS, DN_DIM), lw.normw)
+    if return_scaled and _ag_rowpar_ok(ex, lw, "out_fp8_peer", B * T, v_inner):
+        return RowParInput(gated_fp8.view(B, T, v_inner), sa2, lw.out_fp8, lw.out_s,
+                           lw.out_fp8_peer, lw.out_s_peer)
     return _fp8_linear_or_raw(gated_fp8.view(B, T, v_inner), sa2, lw.out_fp8, lw.out_s, raw_ok=return_scaled)
 
 def _layer_prefill_step(x, prev_down, prev_sa, prev_sb, lw, ex, i, rope_cos, rope_sin, kv_start, defer_down: bool):
@@ -839,7 +873,9 @@ def _layer_prefill_step(x, prev_down, prev_sa, prev_sb, lw, ex, i, rope_cos, rop
     h_res = (attn_prefill(h_fp8, sa, lw, ex, i, rope_cos, rope_sin, kv_start, return_scaled=True)
              if i in ATTN_LAYERS else dn_prefill(h_fp8, sa, lw, ex, i, return_scaled=True))
 
-    if isinstance(h_res, tuple):
+    if isinstance(h_res, RowParInput):
+        h_fp8, sa = tp_ctx.ag_rowpar_add_rms_norm_fp8(h_res, x, lw.norm2)
+    elif isinstance(h_res, tuple):
         if tp_ctx is not None:
             h_fp8, sa = tp_ctx.scaled_allreduce_add_rms_norm_fp8(*h_res, x, lw.norm2)
         else:
@@ -854,6 +890,11 @@ def _layer_prefill_step(x, prev_down, prev_sa, prev_sb, lw, ex, i, rope_cos, rop
         act_fp8, sa2 = fused_silu_mul_fp8_scaled(gu_raw, sa, lw.gateup_s)
         if defer_down:
             if tp_ctx is None or i + 1 < N_LAYERS:
+                if tp_ctx is not None and tp_ctx.can_overlap_gemm_allreduce(M, D):
+                    # Host-SHM TP2: compute down_proj in row chunks inside the all-reduce so
+                    # the copy engines ship each chunk while the next one is computed.
+                    down_w = lw.down_fp8
+                    return DeferredRawMM(act_fp8, lambda a, _w=down_w: _fp8_mm_raw(a, _w)), sa2, lw.down_s
                 return _fp8_mm_raw(act_fp8, lw.down_fp8), sa2, lw.down_s
             down = fp8_linear(act_fp8, sa2, lw.down_fp8, lw.down_s).reshape(B, T, D)
             tp_ctx.allreduce_bf16_(down)
