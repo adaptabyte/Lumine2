@@ -68,8 +68,14 @@ def _check_section(section, allowed, where):
 
 def apply_config(args, known_games):
     """Fill unset arguments: command line > games.<game> > top level."""
+    from lumine2_client.games import user_game_settings
+
     config = read_config(args.config, known_games)
-    game_config = config["games"].get(args.game, {})
+    # A custom game's own settings (games/<game>.json) sit below config.json's.
+    custom = user_game_settings(args.game)
+    if custom:
+        _check_section(custom, GAME_CONFIG_FIELDS, f"custom game {args.game}")
+    game_config = {**custom, **config["games"].get(args.game, {})}
 
     if args.instruction is None:
         args.instruction = game_config.get("instruction", config["default_instruction"])

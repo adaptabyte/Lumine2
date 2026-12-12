@@ -34,7 +34,8 @@ class PackageTests(unittest.TestCase):
         config_path, prompt_path, count = json.loads(result.stdout)
         self.assertEqual(Path(config_path), ROOT / "config.json")
         self.assertEqual(Path(prompt_path), ROOT / "prompts")
-        self.assertEqual(count, len(list((ROOT / "prompts" / "games").glob("*.txt"))))
+        # Custom games in <client>/games/ add to the built-in prompts.
+        self.assertGreaterEqual(count, len(list((ROOT / "prompts" / "games").glob("*.txt"))))
 
     def test_every_game_loads_both_mode_endings(self):
         for game in cli.list_games():

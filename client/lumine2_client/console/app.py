@@ -91,15 +91,114 @@ def effective_server_url(settings):
 
 
 def game_instructions(games):
-    """Each game's default instruction from config.json."""
+    """Each game's default instruction: config.json, then the custom game's own."""
+    from lumine2_client.games import user_game_settings
+
     try:
         from lumine2_client.config import read_config
 
         config = read_config(None, games)
     except Exception:
         return {}
-    return {game: config["games"].get(game, {}).get("instruction", config["default_instruction"])
-            for game in games}
+    defaults = {}
+    for game in games:
+        try:
+            custom = user_game_settings(game)
+        except (OSError, ValueError):
+            custom = {}
+        defaults[game] = config["games"].get(game, {}).get(
+            "instruction", custom.get("instruction", config["default_instruction"]))
+    return defaults
+
+
+_BUILTIN_NAMES = {"genshin_impact": "Genshin Impact", "cyberpunk_2077": "Cyberpunk 2077",
+                  "spider_man_2": "Spider-Man 2", "hollow_knight": "Hollow Knight"}
+
+
+def game_info(games):
+    """Display name, language and kind of every game, for the page."""
+    from lumine2_client.games import is_user_game, load_user_game
+
+    info = {}
+    for game in games:
+        match = re.fullmatch(r"(.*?)[_-](en|cn|zh)", game)
+        base, lang = (match.group(1), match.group(2)) if match else (game, "")
+        entry = {"lang": "English" if lang == "en" else "Chinese" if lang in ("cn", "zh") else "",
+                 "custom": False, "editable": lang == "en"}
+        if is_user_game(game):
+            try:
+                entry.update(name=load_user_game(game)["name"], custom=True, editable=True)
+            except (OSError, ValueError):
+                entry.update(name=game, custom=True, broken=True)
+        else:
+            entry["name"] = _BUILTIN_NAMES.get(base) or base.replace("_", " ").title()
+        info[game] = entry
+    return info
+
+
+def game_details(game, games):
+    """Everything the page's game editor shows: a custom game, or a built-in
+    English game as the start of a custom copy."""
+    from lumine2_client.cli import GAME_ROOT
+    from lumine2_client.games import builtin_game_details, is_user_game, load_user_game, user_game_settings
+
+    if game not in games:
+        raise ConsoleError("Unknown game", 404)
+    if is_user_game(game):
+        data = load_user_game(game)
+        data.setdefault("process_name", "")
+        data.setdefault("instruction", "")
+        return dict(data, game=game, custom=True)
+    details = builtin_game_details((GAME_ROOT / f"{game}.txt").read_text(encoding="utf-8-sig"))
+    if details is None:
+        raise ConsoleError("This game's prompt can't be edited here", 404)
+    from lumine2_client.config import read_config
+
+    section = read_config(None, games)["games"].get(game, {})
+    return dict(details, game=game, custom=False, process_name=section.get("process_name", ""),
+                instruction=game_instructions([game]).get(game, ""))
+
+
+# Windows that are never games, left out of the program picker.
+_NOT_GAMES = {
+    "explorer.exe", "applicationframehost.exe", "textinputhost.exe", "systemsettings.exe", "searchhost.exe",
+    "startmenuexperiencehost.exe", "shellexperiencehost.exe", "lockapp.exe", "conhost.exe",
+    "windowsterminal.exe", "openconsole.exe", "cmd.exe", "powershell.exe", "pwsh.exe", "python.exe",
+    "pythonw.exe", "taskmgr.exe", "nvidia overlay.exe", "nvidia share.exe", "gamebar.exe",
+    "widgets.exe", "tailscale-ipn.exe",
+}
+
+
+def running_programs():
+    """Programs with a visible window on this PC, for picking a game's process name.
+    Returns None where this is not supported (anything but Windows)."""
+    if sys.platform != "win32":
+        return None
+    import psutil
+    import win32gui
+    import win32process
+
+    found = {}
+
+    def visit(hwnd, _):
+        try:
+            if not win32gui.IsWindowVisible(hwnd):
+                return True
+            title = win32gui.GetWindowText(hwnd).strip()
+            if not title:
+                return True
+            _, pid = win32process.GetWindowThreadProcessId(hwnd)
+            if pid == os.getpid():
+                return True
+            name = psutil.Process(pid).name()
+        except Exception:
+            return True
+        if name.casefold() not in _NOT_GAMES:
+            found.setdefault(name, title)
+        return True
+
+    win32gui.EnumWindows(visit, None)
+    return [{"process": name, "title": title} for name, title in sorted(found.items(), key=lambda kv: kv[0].casefold())]
 
 
 # --------------------------------------------------------------------------
@@ -302,7 +401,9 @@ def action_step(record):
 # Session: one agent run at a time
 
 class ConsoleError(Exception):
-    status = 409
+    def __init__(self, message, status=409):
+        super().__init__(message)
+        self.status = status
 
 
 class Session:
@@ -348,9 +449,21 @@ class Session:
         self.hub.publish("state", self.snapshot())
 
     def public_settings(self):
+        from lumine2_client.games import KEY_NAMES
+
         defaults = game_instructions(self.games)
         return dict(self.settings, server_effective=effective_server_url(self.settings),
-                    games=self.games, frame_sizes=FRAME_SIZES, defaults=defaults)
+                    games=self.games, frame_sizes=FRAME_SIZES, defaults=defaults,
+                    game_info=game_info(self.games), key_names=KEY_NAMES,
+                    programs_supported=sys.platform == "win32")
+
+    def refresh_games(self):
+        from lumine2_client.cli import list_games
+
+        self.games = list_games()
+        if self.settings.get("game") not in self.games:
+            self.settings["game"] = _default_game(self.games)
+            save_settings(self.settings)
 
     # Commands ----------------------------------------------------------------
     def start(self, instruction=None):
@@ -594,6 +707,17 @@ def _short_error(exc):
     return (text[:160] + "…") if len(text) > 160 else text
 
 
+def _game_error(exc):
+    """A validation error from games.py, in the words the game sheet uses."""
+    text = str(exc).replace("custom game: ", "")
+    for field, label in (("process_name", "Program"), ("instruction", "Default task"),
+                         ("controls", "Controls"), ("name", "Name")):
+        if text.startswith(field):
+            text = label + text[len(field):]
+            break
+    return text.replace("name and process_name", "Name and Program")
+
+
 def _parse_quietly(parse_args, argv):
     import contextlib
     import io
@@ -673,12 +797,23 @@ class Handler(BaseHTTPRequestHandler):
         if path.startswith("/static/"):
             return self._static(path[len("/static/"):])
         if path == "/api/state":
+            session.refresh_games()  # pick up game files added or removed by hand
             return self._json({"session": session.snapshot(), "settings": session.public_settings(),
                                "health": session.health, **hub.snapshot()})
         if path == "/api/events":
             return self._events()
         if path == "/api/health":
             return self._json(session.probe_health())
+        if path == "/api/windows":
+            return self._programs()
+        match = re.fullmatch(r"/api/game/([A-Za-z0-9_-]{1,80})", path)
+        if match:
+            try:
+                return self._json(game_details(match.group(1), session.games))
+            except ConsoleError as exc:
+                return self._error(exc.status, str(exc))
+            except (OSError, ValueError) as exc:
+                return self._error(500, _short_error(exc))
         match = re.fullmatch(r"/api/frame/(\d+)/(\d+)\.jpg", path)
         if match:
             data = hub.frame(int(match.group(1)), int(match.group(2)))
@@ -689,6 +824,15 @@ class Handler(BaseHTTPRequestHandler):
         return self._error(404, "Not found")
 
     do_HEAD = do_GET
+
+    def _programs(self):
+        try:
+            programs = running_programs()
+        except Exception as exc:  # pywin32 or psutil missing, access denied...
+            return self._json({"supported": False, "error": _short_error(exc), "programs": []})
+        if programs is None:
+            return self._json({"supported": False, "programs": []})
+        return self._json({"supported": True, "programs": programs})
 
     def _static(self, name):
         target = (STATIC_ROOT / name).resolve()
@@ -713,6 +857,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("X-Accel-Buffering", "no")
             self.send_header("Connection", "close")
             self.end_headers()
+            session.refresh_games()
             snapshot = {"session": session.snapshot(), "settings": session.public_settings(),
                         "health": session.health, **hub.snapshot()}
             first = json.dumps(snapshot, separators=(",", ":"), ensure_ascii=False)
@@ -765,6 +910,12 @@ class Handler(BaseHTTPRequestHandler):
             elif path == "/api/settings":
                 self._update_settings(body)
                 return self._json({"settings": session.public_settings()})
+            elif path == "/api/games/save":
+                game = self._save_game(body)
+                return self._json({"game": game, "settings": session.public_settings()})
+            elif path == "/api/games/delete":
+                self._delete_game(body)
+                return self._json({"settings": session.public_settings()})
             else:
                 return self._error(404, "Not found")
         except ConsoleError as exc:
@@ -789,6 +940,10 @@ class Handler(BaseHTTPRequestHandler):
             if body["game"] not in session.games:
                 raise ConsoleError("Unknown game")
             changes["game"] = body["game"]
+            if body["game"] != settings.get("game") and "instruction" not in body:
+                # A task written for one game rarely suits another: fall back
+                # to the new game's default task.
+                changes["instruction"] = ""
         if "frame_size" in body:
             if body["frame_size"] not in FRAME_SIZES:
                 raise ConsoleError("Unsupported frame size")
@@ -802,6 +957,64 @@ class Handler(BaseHTTPRequestHandler):
         self.console.hub.publish("settings", session.public_settings())
         if "server_url" in changes:
             threading.Thread(target=session.probe_health, daemon=True).start()
+
+
+    def _save_game(self, body):
+        from lumine2_client import games as custom
+
+        session = self.console.session
+        game = body.get("game")
+        if game is not None and not custom.is_user_game(game):
+            raise ConsoleError("Only custom games can be changed. Save a copy instead.")
+        data = {key: body.get(key) for key in ("name", "process_name", "instruction", "controls")}
+        if game is not None:
+            # Keep settings the page doesn't edit, such as handoff_release_keys.
+            try:
+                kept = custom.load_user_game(game)
+            except (OSError, ValueError):
+                kept = {}
+            if "handoff_release_keys" in kept:
+                data["handoff_release_keys"] = kept["handoff_release_keys"]
+        with session.lock:
+            if game is not None and session.phase not in ("idle", "error") and session.game == game:
+                raise ConsoleError("Stop Lumine2 before changing the game it is playing.")
+        try:
+            game = custom.save_user_game(data, game=game, taken=session.games)
+        except ValueError as exc:
+            raise ConsoleError(_game_error(exc), 400) from None
+        except OSError as exc:
+            raise ConsoleError(f"Could not save the game: {_short_error(exc)}", 500) from None
+        session.refresh_games()
+        if body.get("select", True):
+            if game != session.settings.get("game"):
+                session.settings["instruction"] = ""
+            session.settings["game"] = game
+            save_settings(session.settings)
+        self.console.hub.log(f"Console: saved custom game {game}", "info")
+        self.console.hub.publish("settings", session.public_settings())
+        return game
+
+    def _delete_game(self, body):
+        from lumine2_client import games as custom
+
+        session = self.console.session
+        game = body.get("game")
+        if not isinstance(game, str) or not custom.is_user_game(game):
+            raise ConsoleError("Only custom games can be deleted.", 400)
+        with session.lock:
+            if session.phase not in ("idle", "error") and session.game == game:
+                raise ConsoleError("Stop Lumine2 before deleting the game it is playing.")
+        try:
+            custom.delete_user_game(game)
+        except (OSError, ValueError) as exc:
+            raise ConsoleError(f"Could not delete the game: {_short_error(exc)}", 500) from None
+        was_selected = session.settings.get("game") == game
+        session.refresh_games()
+        if was_selected:
+            session.settings["instruction"] = ""
+            save_settings(session.settings)
+        self.console.hub.log(f"Console: deleted custom game {game}", "info")
+        self.console.hub.publish("settings", session.public_settings())
 
 
 class ConsoleServer(ThreadingHTTPServer):
