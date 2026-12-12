@@ -11,6 +11,10 @@ Its system prompt is prompts/templates/game.en.txt with <game_name> and
 <controls> filled in, the same layout as the built-in English prompts, so it
 pairs with the English mode endings. The file name (without .json) is the
 game's name for --game and must end in _en.
+
+Any game's prompt, built-in or custom, can also be edited (in the console, or
+by hand) as games/prompts/<game>.txt. That file then replaces the game prompt
+the model reads; deleting it restores the original.
 """
 
 import json
@@ -150,6 +154,80 @@ def delete_user_game(game):
     if not is_user_game(game):
         raise ValueError(f"No custom game {game!r}")
     (USER_GAME_ROOT / f"{game}.json").unlink()
+    delete_edited_prompt(game)
+
+
+# --------------------------------------------------------------------------
+# Edited prompts: games/prompts/<game>.txt replaces a game's prompt
+
+MAX_PROMPT = 16000
+_GAME_NAME = re.compile(r"[A-Za-z0-9_-]{1,80}\Z")
+
+
+def _clean_prompt(text):
+    return text.replace("\r\n", "\n").replace("\r", "\n").strip()
+
+
+def edited_prompt_path(game):
+    if not _GAME_NAME.match(game or ""):
+        raise ValueError(f"Invalid game name {game!r}")
+    return USER_GAME_ROOT / "prompts" / f"{game}.txt"
+
+
+def has_edited_prompt(game):
+    try:
+        return edited_prompt_path(game).is_file()
+    except ValueError:
+        return False
+
+
+def original_game_prompt(game):
+    """(text, path): the game prompt as shipped, or built from a custom game's file."""
+    from lumine2_client.cli import GAME_ROOT
+
+    path = GAME_ROOT / f"{game}.txt"
+    if path.is_file():
+        return _clean_prompt(path.read_text(encoding="utf-8-sig")), path
+    if is_user_game(game):
+        return _clean_prompt(user_game_prompt(game)), USER_GAME_ROOT / f"{game}.json"
+    raise ValueError(f"No prompt for game {game!r}")
+
+
+def game_prompt(game):
+    """(text, path, edited): the prompt the model reads for a game, before the mode ending."""
+    if has_edited_prompt(game):
+        path = edited_prompt_path(game)
+        text = _clean_prompt(path.read_text(encoding="utf-8-sig"))
+        if text:
+            return text, path, True
+    text, path = original_game_prompt(game)
+    return text, path, False
+
+
+def save_edited_prompt(game, text):
+    """Save an edited prompt; one equal to the original removes the edit.
+    Returns whether the game now has an edited prompt."""
+    if not isinstance(text, str):
+        raise ValueError("The prompt must be text")
+    text = _clean_prompt(text)
+    if not text:
+        raise ValueError("The prompt can't be empty. Restore the original instead.")
+    if len(text) > MAX_PROMPT:
+        raise ValueError(f"The prompt is longer than {MAX_PROMPT} characters")
+    original, _ = original_game_prompt(game)
+    if text == original:
+        delete_edited_prompt(game)
+        return False
+    path = edited_prompt_path(game)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(".txt.tmp")
+    temporary.write_text(text + "\n", encoding="utf-8", newline="\n")
+    temporary.replace(path)
+    return True
+
+
+def delete_edited_prompt(game):
+    edited_prompt_path(game).unlink(missing_ok=True)
 
 
 def builtin_game_details(prompt_text):

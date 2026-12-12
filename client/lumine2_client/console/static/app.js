@@ -176,6 +176,10 @@ function applySnapshot(data) {
 }
 
 function applySession(session) {
+  // A command's reply and the live updates come over different connections,
+  // so the reply to Stop can land after the update saying the run has ended.
+  // Keep the newest state, or the page would wait on "Stopping" for good.
+  if (S.session && S.session.now && session.now && session.now < S.session.now) return;
   const previous = S.session ? S.session.state : null;
   S.session = session;
   if (session.now) S.skew = session.now - Date.now() / 1000;
@@ -551,6 +555,9 @@ function renderTask() {
   const node = $("taskText");
   node.textContent = text || "Default task for this game";
   node.classList.toggle("placeholder", !text);
+  const info = ((S.settings || {}).game_info || {})[promptGame()];
+  $("promptState").textContent = info && info.prompt_edited ? "Edited" : "";
+  if (!$("promptSheet").hidden) renderPromptSheet();  // a run started or stopped meanwhile
 }
 
 function openTaskSheet() {
@@ -581,15 +588,18 @@ function autosize(textarea) {
   textarea.style.height = `${Math.min(260, textarea.scrollHeight + 2)}px`;
 }
 
+async function stopAndWait() {
+  if (!active()) return;
+  await post("/api/stop");
+  await waitFor(() => ["idle", "error"].includes(state()), 20000);
+}
+
 async function submitTask() {
   const text = $("taskInput").value.trim();
   const button = $("taskGo");
   button.disabled = true;
   try {
-    if (active()) {
-      await post("/api/stop");
-      await waitFor(() => ["idle", "error"].includes(state()), 20000);
-    }
+    await stopAndWait();
     closeSheet($("taskSheet"));
     await startRun(text || undefined);
   } catch (err) {
@@ -1223,6 +1233,7 @@ async function openGameSheet(game) {
   $("gPrograms").replaceChildren();
   $("gPick").hidden = !settings.programs_supported;
   $("gDeleteSection").hidden = !G.custom;
+  $("gPromptNote").hidden = !(G.custom && ((settings.game_info || {})[game] || {}).prompt_edited);
   $("gCopyNote").hidden = !game || G.custom;
   resetDelete();
   $("gKeyNames").hidden = true;
@@ -1335,6 +1346,173 @@ $("gKeysBtn").addEventListener("click", toggleKeyNames);
 $("gControls").addEventListener("input", () => { renderKeyCheck(); updateGameSave(); });
 $("gName").addEventListener("input", updateGameSave);
 $("gTask").addEventListener("input", (e) => autosize(e.target));
+
+/* ---------------------------------------------------------------- game prompt */
+
+// The game's whole prompt, before the mode and task. An edited prompt is kept
+// on the PC in games/prompts/ and replaces the original until restored.
+const P = { game: null, saved: "", original: "", edited: false, max: 16000, path: "", draft: null,
+  resetArmed: false, resetTimer: null };
+const TIPS = /^\*\*(Tips|提示)\*\*[ \t]*$/m;
+const normalizePrompt = (text) => text.replace(/\r\n?/g, "\n").trim();
+
+function promptGame() {
+  return (S.session && active() && S.session.game) || (S.settings || {}).game;
+}
+
+function applyPrompt(data) {
+  Object.assign(P, { game: data.game, saved: data.text, original: data.original, edited: data.edited,
+    max: data.max_length || P.max, path: data.path || "" });
+}
+
+async function openPromptSheet() {
+  const game = promptGame();
+  if (!game) return;
+  let data;
+  try {
+    const response = await fetch(`/api/prompt/${encodeURIComponent(game)}`);
+    data = await response.json();
+    if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+  } catch (err) {
+    toast(err.message, "bad", "warn");
+    return;
+  }
+  applyPrompt(data);
+  const { name, lang } = gameName(game);
+  $("promptHeader").textContent = lang ? `${name} · ${lang}` : name;
+  // Unsaved edits survive an accidental swipe-down, unless the prompt changed meanwhile.
+  const draft = P.draft;
+  $("promptInput").value = draft && draft.game === game && draft.saved === data.text ? draft.text : data.text;
+  resetPromptRestore();
+  openSheet($("promptSheet"));
+  renderPromptSheet();
+  sizePrompt();
+}
+
+function checkPrompt(text) {
+  const problems = [];
+  if (!text) problems.push("The prompt is empty. Restore the original instead.");
+  else {
+    if (!text.includes("<|action_start|>")) problems.push("The output format is missing. Lumine2 needs it to answer with key presses.");
+    if (/\*\*\s*(operating mode|运行模式)\s*\*\*/i.test(text)) problems.push("The mode and task are added after this prompt. Remove this copy so they don't appear twice.");
+    if (text.length > P.max) problems.push(`${nf.format(text.length)} characters; the limit is ${nf.format(P.max)}.`);
+  }
+  return problems;
+}
+
+function renderPromptSheet() {
+  const text = normalizePrompt($("promptInput").value);
+  const problems = checkPrompt(text);
+  const blocking = !text || text.length > P.max;
+  const node = $("promptCheck");
+  if (problems.length) {
+    node.replaceChildren(...problems.map((p) => el("div", { class: "bad" }, icon("warn"), el("span", { text: p }))));
+  } else {
+    node.replaceChildren(el("div", { class: "ok" }, icon("checkcircle"),
+      el("span", { text: text === P.original ? "Same as the original prompt." : "Changed from the original prompt." })));
+  }
+  $("promptSave").disabled = blocking || text === P.saved;
+  $("promptTips").hidden = TIPS.test(text);
+  const running = active() && S.session && S.session.game === P.game;
+  $("promptRunSection").hidden = !running;
+  $("promptRestart").disabled = blocking;
+  $("promptResetSection").hidden = !P.edited;
+  $("promptPath").textContent = P.edited ? `Your edited prompt is saved on this PC as ${P.path} in the client folder.` : "";
+}
+
+function sizePrompt() {
+  const area = $("promptInput");
+  const body = area.closest(".sheet-body");
+  const top = body.scrollTop;
+  area.style.height = "auto";
+  area.style.height = `${area.scrollHeight + 2}px`;
+  body.scrollTop = top;
+}
+
+function onPromptInput() {
+  P.draft = { game: P.game, saved: P.saved, text: $("promptInput").value };
+  sizePrompt();
+  renderPromptSheet();
+}
+
+function addTips() {
+  const area = $("promptInput");
+  const heading = /_(cn|zh)$/.test(P.game || "") ? "**提示**" : "**Tips**";
+  area.value = `${area.value.replace(/\s+$/, "")}\n\n${heading}\n- `;
+  area.focus({ preventScroll: true });
+  area.setSelectionRange(area.value.length, area.value.length);
+  onPromptInput();
+  const body = area.closest(".sheet-body");
+  body.scrollTop += area.getBoundingClientRect().bottom - body.getBoundingClientRect().bottom + 96;
+}
+
+async function savePrompt(restart) {
+  const text = normalizePrompt($("promptInput").value);
+  const buttons = [$("promptSave"), $("promptRestart")];
+  buttons.forEach((b) => { b.disabled = true; });
+  try {
+    let message = "Prompt saved";
+    if (text !== P.saved) {
+      const data = await post("/api/prompts/save", { game: P.game, text });
+      applyPrompt(data.prompt);
+      if (!data.prompt.edited) message = "Back to the original prompt";
+    }
+    P.draft = null;
+    closeSheet($("promptSheet"));
+    if (restart) {
+      toast("Restarting with the new prompt", "ok", "checkcircle");
+      await stopAndWait();
+      await startRun((S.session && S.session.instruction) || undefined);
+    } else {
+      toast(active() ? `${message}. It applies when Lumine2 restarts.` : message, "ok", "checkcircle");
+    }
+  } catch (err) {
+    toast(err.message, "bad", "warn");
+  } finally {
+    renderPromptSheet();
+  }
+}
+
+function resetPromptRestore() {
+  clearTimeout(P.resetTimer);
+  P.resetArmed = false;
+  const button = $("promptReset");
+  button.classList.remove("confirm");
+  button.querySelector(".row-label").textContent = "Restore Original Prompt";
+}
+
+async function restorePrompt() {
+  if (!P.resetArmed) {
+    P.resetArmed = true;
+    const button = $("promptReset");
+    button.classList.add("confirm");
+    button.querySelector(".row-label").textContent = "Tap Again to Restore";
+    P.resetTimer = setTimeout(resetPromptRestore, 3500);
+    return;
+  }
+  resetPromptRestore();
+  try {
+    const data = await post("/api/prompts/reset", { game: P.game });
+    applyPrompt(data.prompt);
+    P.draft = null;
+    $("promptInput").value = data.prompt.text;
+    sizePrompt();
+    renderPromptSheet();
+    toast("Original prompt restored", "ok", "checkcircle");
+  } catch (err) {
+    toast(err.message, "bad", "warn");
+  }
+}
+
+$("promptBtn").addEventListener("click", openPromptSheet);
+$("promptInput").addEventListener("input", onPromptInput);
+$("promptTips").addEventListener("click", addTips);
+$("promptSave").addEventListener("click", () => savePrompt(false));
+$("promptRestart").addEventListener("click", () => savePrompt(true));
+$("promptReset").addEventListener("click", restorePrompt);
+// Cancel throws the edits away; a swipe or a tap outside keeps them for next time.
+$("promptSheet").querySelector(".sheet-head [data-close]").addEventListener("click", () => { P.draft = null; });
+window.addEventListener("resize", () => { if (!$("promptSheet").hidden) sizePrompt(); });
 
 /* ---------------------------------------------------------------- sheets */
 
