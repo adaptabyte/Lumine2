@@ -15,10 +15,13 @@ intermediate=4304 -> padded 4352`):
 """
 from __future__ import annotations
 
+import os
+
 import torch
 import triton
 import triton.language as tl
 from sash.kernels.arch_profile import get_arch_profile
+from sash.kernels.sm120_bs_gemm import bs_fp8_gemm, bs_gemm_ok, enabled_for_device as _bs_enabled_for_device
 
 _LOG2E = 1.4426950408889634
 _D_QK_PAD = 96   # 64 + 32 (minimum Hopper FP8 WGMMA K-split covering head_dim=72)
@@ -250,11 +253,25 @@ def _vit_qkv_rope_fp8_split96(
 
 
 @triton.jit
+def _dot_e4m3(a, b, acc, BS_MMA: tl.constexpr):
+    """FP8 x FP8 -> FP32 dot.  With BS_MMA, use the block-scaled MMA with unit E8M0
+    scales (127 == 2^0): the same product, but full rate on SM120 GeForce, where the
+    Ada-style FP8 MMA with FP32 accumulation runs at half rate."""
+    if BS_MMA:
+        ua = tl.full((a.shape[0], a.shape[1] // 32), 127, tl.uint8)
+        ub = tl.full((b.shape[1], b.shape[0] // 32), 127, tl.uint8)
+        return tl.dot_scaled(a, ua, "e4m3", b, ub, "e4m3", acc)
+    else:
+        return tl.dot(a, b, acc)
+
+
+@triton.jit
 def _vit_fp8_attn_split96(
     Q0_DESC, Q1_DESC, K0_DESC, K1_DESC, VT0_DESC, VT1_DESC, Q_SC, OUT_BF16,
     N, N_PAD, SCALE_LOG2E, INV_V_GAIN,
     H: tl.constexpr, HD: tl.constexpr, D_V: tl.constexpr,
     BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, NUM_STAGES: tl.constexpr,
+    BS_MMA: tl.constexpr = False,
 ):
     """Zero-waste d=72 Hopper TMA + FP8 WGMMA bidirectional ViT attention."""
     q_blk = tl.program_id(0)
@@ -278,8 +295,8 @@ def _vit_fp8_attn_split96(
         n0 = b * BLOCK_N
         k0 = K0_DESC.load([h_row_base + n0, 0])
         k1 = K1_DESC.load([h_row_base + n0, 64])
-        s = tl.dot(q0, tl.trans(k0))
-        s = tl.dot(q1, tl.trans(k1), s)
+        s = _dot_e4m3(q0, tl.trans(k0), tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32), BS_MMA)
+        s = _dot_e4m3(q1, tl.trans(k1), s, BS_MMA)
         row_max = tl.max(s, 1) * eff_scale
         m_new = tl.maximum(m_i, row_max)
         alpha = tl.math.exp2(m_i - m_new)
@@ -288,9 +305,9 @@ def _vit_fp8_attn_split96(
         vt0 = VT0_DESC.load([vt_row_base, n0])
         vt1 = VT1_DESC.load([vt_row_base + 64, n0])
         acc0 = acc0 * alpha[:, None]
-        acc0 = tl.dot(pf, tl.trans(vt0), acc0)
+        acc0 = _dot_e4m3(pf, tl.trans(vt0), acc0, BS_MMA)
         acc1 = acc1 * alpha[:, None]
-        acc1 = tl.dot(pf, tl.trans(vt1), acc1)
+        acc1 = _dot_e4m3(pf, tl.trans(vt1), acc1, BS_MMA)
         l_i = l_i * alpha + tl.sum(p, 1)
         m_i = m_new
 
@@ -300,8 +317,8 @@ def _vit_fp8_attn_split96(
         valid = key < N
         k0 = K0_DESC.load([h_row_base + n0, 0])
         k1 = K1_DESC.load([h_row_base + n0, 64])
-        s = tl.dot(q0, tl.trans(k0))
-        s = tl.dot(q1, tl.trans(k1), s)
+        s = _dot_e4m3(q0, tl.trans(k0), tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32), BS_MMA)
+        s = _dot_e4m3(q1, tl.trans(k1), s, BS_MMA)
         s = tl.where(valid[None, :], s * eff_scale[:, None], float("-inf"))
         m_new = tl.maximum(m_i, tl.max(s, 1))
         alpha = tl.where(m_new == float("-inf"), 1.0, tl.math.exp2(m_i - m_new))
@@ -310,9 +327,9 @@ def _vit_fp8_attn_split96(
         vt0 = VT0_DESC.load([vt_row_base, n0])
         vt1 = VT1_DESC.load([vt_row_base + 64, n0])
         acc0 = acc0 * alpha[:, None]
-        acc0 = tl.dot(pf, tl.trans(vt0), acc0)
+        acc0 = _dot_e4m3(pf, tl.trans(vt0), acc0, BS_MMA)
         acc1 = acc1 * alpha[:, None]
-        acc1 = tl.dot(pf, tl.trans(vt1), acc1)
+        acc1 = _dot_e4m3(pf, tl.trans(vt1), acc1, BS_MMA)
         l_i = l_i * alpha + tl.sum(p, 1)
         m_i = m_new
 
@@ -405,6 +422,10 @@ def vit_blocks_forward_fp8(
     profile = get_arch_profile(xi.device)
     use_split96 = profile.vit_attn_mode == "sm90_split96_wgmma"
     use_fast_accum = profile.use_fast_accum
+    use_bs_attn = (_bs_enabled_for_device(xi.device) and
+                   os.environ.get("SM120_VIT_BS_MMA", "1").lower() not in ("0", "false", "off", "no"))
+    use_bs_fc2 = (_bs_enabled_for_device(xi.device) and
+                  bs_gemm_ok(N, int(blocks[0].fc2_fp8.shape[1]), int(blocks[0].fc2_fp8.shape[0])))
 
     d_in_fc1 = int(blocks[0].fc1_b.shape[0])
     d_pad_fc2 = int(blocks[0].fc2_fp8.shape[1])
@@ -456,7 +477,7 @@ def vit_blocks_forward_fp8(
                 q0d, q1d, k0d, k1d, vt0d, vt1d, q_sc, attn_bf16,
                 N, n_pad, attn_scale, inv_v_gain,
                 H=H, HD=HD, D_V=_D_V_PAD, BLOCK_M=64, BLOCK_N=128, NUM_STAGES=3,
-                num_warps=4, num_stages=3,
+                BS_MMA=use_bs_attn, num_warps=4, num_stages=3,
             )
         else:
             qkv_scaled = (qkv_raw.float() * (h_sc[:, None] * vb.qkv_s)).to(torch.bfloat16)
@@ -495,10 +516,13 @@ def vit_blocks_forward_fp8(
                 fc1_raw, h_sc, vb.fc1_s, vb.fc1_b, fc1_fp8, fc1_sc,
                 N, fc1_raw.stride(0), D_IN=d_in_fc1, D_PAD=d_pad_fc2, TILE=1024, num_warps=4,
             )
-        fc2_raw = torch._scaled_mm(
-            fc1_fp8, vb.fc2_fp8.t(), scale_a=unit, scale_b=unit,
-            out_dtype=torch.bfloat16, use_fast_accum=use_fast_accum,
-        )
+        if use_bs_fc2:
+            fc2_raw = bs_fp8_gemm(fc1_fp8, vb.fc2_fp8, out_dtype=torch.bfloat16)
+        else:
+            fc2_raw = torch._scaled_mm(
+                fc1_fp8, vb.fc2_fp8.t(), scale_a=unit, scale_b=unit,
+                out_dtype=torch.bfloat16, use_fast_accum=use_fast_accum,
+            )
         if tp_sharded:
             _vit_scale_raw_bf16_inplace[(N,)](fc2_raw, fc1_sc, vb.fc2_s, N, D=D, BLOCK=block_d, num_warps=4)
             tp_ctx.allreduce_bf16_(fc2_raw)
