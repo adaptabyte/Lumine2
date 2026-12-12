@@ -179,14 +179,25 @@ def build_system_prompt(template, instruction, history_rounds=None):
     return template.replace("<instruction>", instruction)
 
 
-def run_evaluation(run_loop, argv=None):
-    args = parse_args(argv)
+def run_evaluation(run_loop, argv=None, *, args=None, hooks=None):
+    """Run one evaluation session.
+
+    hooks (optional, used by lumine2_client.console) may define
+    on_stop_controller(stop), called once the stop event exists, and
+    open_game(stop_event), which replaces the real game environment.
+    """
+    if args is None:
+        args = parse_args(argv)
     games = list_games()
     select_game(args, games)
     apply_config(args, games)
     print(f"Instruction: {args.instruction}", flush=True)
     print(f"Keys released at batch handoff: {', '.join(sorted(args.handoff_release_keys)) or '(none)'}", flush=True)
-    from lumine2_client.env.game_env import CAPTURE_BEFORE_COUNTDOWN, GeneralGameEnv
+    custom_game = getattr(hooks, "open_game", None)
+    if custom_game is None:
+        from lumine2_client.env.game_env import CAPTURE_BEFORE_COUNTDOWN, GeneralGameEnv
+    else:
+        CAPTURE_BEFORE_COUNTDOWN = False
     from lumine2_client.model.client import make_model_client
     from lumine2_client.model.inference import set_target_frame_size
     resolved_size = set_target_frame_size(args.frame_size)
@@ -199,9 +210,13 @@ def run_evaluation(run_loop, argv=None):
     )
     save_path.parent.mkdir(parents=True, exist_ok=True)
     print(f"Execution log: {save_path.resolve()}", flush=True)
-    print("Press Ctrl+F12 to stop at any time (Ctrl+C also works).", flush=True)
+    hotkey = custom_game is None
+    if hotkey:
+        print("Press Ctrl+F12 to stop at any time (Ctrl+C also works).", flush=True)
     try:
-        with StopController() as stop, make_model_client(endpoint=args.model_api_url) as client:
+        with StopController(hotkey=hotkey) as stop, make_model_client(endpoint=args.model_api_url) as client:
+            if hooks is not None and hasattr(hooks, "on_stop_controller"):
+                hooks.on_stop_controller(stop)
             if args.stop_on_stdin_close:
                 stop_when_closed(args.stop_descriptor, stop.event)
             server_config = stop.call(client.check_server_config, log_path=save_path)
@@ -213,6 +228,8 @@ def run_evaluation(run_loop, argv=None):
             model.reset()
 
             def open_game():
+                if custom_game is not None:
+                    return custom_game(stop.event)
                 return GeneralGameEnv(obs_fps=OBS_FPS, action_fps=ACTION_FPS,
                                       monitor_index=args.monitor_index, stop_event=stop.event,
                                       process_name=args.process_name, window_id=args.window_id,
