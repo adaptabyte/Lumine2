@@ -29,3 +29,5 @@ execution_data/
 .DS_Store
 Thumbs.db
 console.json
+# Custom games added in the console (see lumine2_client/games.py)
+/games/
