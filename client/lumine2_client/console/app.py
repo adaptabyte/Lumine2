@@ -15,7 +15,6 @@ from collections import OrderedDict, deque
 from datetime import datetime
 import ipaddress
 import json
-import mimetypes
 import os
 from pathlib import Path
 import queue
@@ -40,6 +39,13 @@ MAX_LOGS = 500
 RECENT_FRAMES = 48
 THOUGHT_FRAMES = 120
 STEP_LINE = re.compile(r"^\[[^\]]{8,40}\] Step: \d+")
+# Fixed types: Windows can map .js to text/plain in the registry, and with
+# nosniff a browser would then refuse to run the page's script.
+CONTENT_TYPES = {
+    ".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8",
+    ".js": "text/javascript; charset=utf-8", ".svg": "image/svg+xml", ".png": "image/png",
+    ".webmanifest": "application/manifest+json", ".json": "application/json; charset=utf-8",
+}
 
 
 # --------------------------------------------------------------------------
@@ -688,11 +694,7 @@ class Handler(BaseHTTPRequestHandler):
         target = (STATIC_ROOT / name).resolve()
         if STATIC_ROOT not in target.parents or not target.is_file():
             return self._error(404, "Not found")
-        content_type = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
-        if target.suffix == ".webmanifest":
-            content_type = "application/manifest+json"
-        if content_type.startswith("text/") or content_type.endswith(("javascript", "json")):
-            content_type += "; charset=utf-8"
+        content_type = CONTENT_TYPES.get(target.suffix.lower(), "application/octet-stream")
         headers = {"Cache-Control": "no-cache"}
         if target.name == "index.html":
             headers["Content-Security-Policy"] = (
@@ -804,7 +806,8 @@ class Handler(BaseHTTPRequestHandler):
 
 class ConsoleServer(ThreadingHTTPServer):
     daemon_threads = True
-    allow_reuse_address = True
+    # On Windows SO_REUSEADDR would let a second console bind the same port.
+    allow_reuse_address = sys.platform != "win32"
 
 
 class Console:
