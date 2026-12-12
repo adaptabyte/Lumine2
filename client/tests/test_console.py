@@ -179,5 +179,69 @@ class ConsoleHostTests(unittest.TestCase):
                 self.assertFalse(host_allowed(host))
 
 
+class ConsolePromptApiTests(unittest.TestCase):
+    """The prompt editor's endpoints, over HTTP like the page uses them."""
+
+    def setUp(self):
+        from unittest.mock import patch
+
+        from lumine2_client import games
+        from lumine2_client.cli import list_games
+        from lumine2_client.console import app
+
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        for target, name, value in ((games, "USER_GAME_ROOT", Path(directory.name) / "games"),
+                                    (app, "SETTINGS_PATH", Path(directory.name) / "console.json")):
+            patcher = patch.object(target, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        game_list = list_games()
+        hub = Hub()
+        session = app.Session(hub, app.load_settings(game_list), game_list)
+        app.Handler.console = app.Console(session, hub)
+        self.server = app.ConsoleServer(("127.0.0.1", 0), app.Handler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        self.base = f"http://127.0.0.1:{self.server.server_address[1]}"
+
+    def request(self, path, body=None):
+        import json
+        import urllib.error
+        import urllib.request
+
+        headers = {"X-Lumine-Console": "1", "Content-Type": "application/json"} if body is not None else {}
+        data = json.dumps(body).encode() if body is not None else None
+        try:
+            with urllib.request.urlopen(urllib.request.Request(self.base + path, data, headers)) as response:
+                return response.status, json.loads(response.read())
+        except urllib.error.HTTPError as exc:
+            return exc.code, json.loads(exc.read())
+
+    def test_edit_and_restore_a_prompt(self):
+        status, prompt = self.request("/api/prompt/genshin_impact_en")
+        self.assertEqual(status, 200)
+        self.assertFalse(prompt["edited"])
+        self.assertEqual(prompt["text"], prompt["original"])
+        status, saved = self.request("/api/prompts/save", {"game": "genshin_impact_en",
+                                                           "text": prompt["text"] + "\n\n**Tips**\n- Stay on roads."})
+        self.assertEqual(status, 200)
+        self.assertTrue(saved["prompt"]["edited"])
+        self.assertTrue(saved["settings"]["game_info"]["genshin_impact_en"]["prompt_edited"])
+        self.assertTrue(self.request("/api/prompt/genshin_impact_en")[1]["text"].endswith("- Stay on roads."))
+        status, restored = self.request("/api/prompts/reset", {"game": "genshin_impact_en"})
+        self.assertEqual(status, 200)
+        self.assertFalse(restored["prompt"]["edited"])
+        self.assertEqual(restored["prompt"]["text"], prompt["original"])
+
+    def test_bad_requests_are_refused(self):
+        self.assertEqual(self.request("/api/prompt/no_such_game_en")[0], 404)
+        self.assertEqual(self.request("/api/prompts/save", {"game": "../config", "text": "x"})[0], 400)
+        status, body = self.request("/api/prompts/save", {"game": "genshin_impact_en", "text": " "})
+        self.assertEqual(status, 400)
+        self.assertIn("empty", body["error"])
+
+
 if __name__ == "__main__":
     unittest.main()

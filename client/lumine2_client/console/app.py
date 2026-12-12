@@ -117,14 +117,14 @@ _BUILTIN_NAMES = {"genshin_impact": "Genshin Impact", "cyberpunk_2077": "Cyberpu
 
 def game_info(games):
     """Display name, language and kind of every game, for the page."""
-    from lumine2_client.games import is_user_game, load_user_game
+    from lumine2_client.games import has_edited_prompt, is_user_game, load_user_game
 
     info = {}
     for game in games:
         match = re.fullmatch(r"(.*?)[_-](en|cn|zh)", game)
         base, lang = (match.group(1), match.group(2)) if match else (game, "")
         entry = {"lang": "English" if lang == "en" else "Chinese" if lang in ("cn", "zh") else "",
-                 "custom": False, "editable": lang == "en"}
+                 "custom": False, "editable": lang == "en", "prompt_edited": has_edited_prompt(game)}
         if is_user_game(game):
             try:
                 entry.update(name=load_user_game(game)["name"], custom=True, editable=True)
@@ -157,6 +157,26 @@ def game_details(game, games):
     section = read_config(None, games)["games"].get(game, {})
     return dict(details, game=game, custom=False, process_name=section.get("process_name", ""),
                 instruction=game_instructions(games).get(game, ""))
+
+
+def prompt_details(game, games):
+    """A game's prompt for the page's prompt editor: what the model reads now,
+    and the original it came from."""
+    from lumine2_client.games import MAX_PROMPT, game_prompt, original_game_prompt
+
+    if game not in games:
+        raise ConsoleError("Unknown game", 404)
+    text, path, edited = game_prompt(game)
+    try:
+        original, _ = original_game_prompt(game)
+    except ValueError:
+        original = ""
+    try:
+        path = path.relative_to(CLIENT_ROOT)  # games/prompts/<game>.txt, as the user finds it
+    except ValueError:
+        pass
+    return {"game": game, "text": text, "original": original, "edited": edited,
+            "path": str(path), "max_length": MAX_PROMPT}
 
 
 # Windows that are never games, left out of the program picker.
@@ -851,6 +871,14 @@ class Handler(BaseHTTPRequestHandler):
                 return self._error(exc.status, str(exc))
             except (OSError, ValueError) as exc:
                 return self._error(500, _short_error(exc))
+        match = re.fullmatch(r"/api/prompt/([A-Za-z0-9_-]{1,80})", path)
+        if match:
+            try:
+                return self._json(prompt_details(match.group(1), session.games))
+            except ConsoleError as exc:
+                return self._error(exc.status, str(exc))
+            except (OSError, ValueError) as exc:
+                return self._error(500, _short_error(exc))
         match = re.fullmatch(r"/api/frame/(\d+)/(\d+)\.jpg", path)
         if match:
             data = hub.frame(int(match.group(1)), int(match.group(2)))
@@ -953,6 +981,9 @@ class Handler(BaseHTTPRequestHandler):
             elif path == "/api/games/delete":
                 self._delete_game(body)
                 return self._json({"settings": session.public_settings()})
+            elif path in ("/api/prompts/save", "/api/prompts/reset"):
+                prompt = self._save_prompt(body, reset=path.endswith("/reset"))
+                return self._json({"prompt": prompt, "settings": session.public_settings()})
             else:
                 return self._error(404, "Not found")
         except ConsoleError as exc:
@@ -1052,6 +1083,32 @@ class Handler(BaseHTTPRequestHandler):
             save_settings(session.settings)
         self.console.hub.log(f"Console: deleted custom game {game}", "info")
         self.console.hub.publish("settings", session.public_settings())
+
+
+    def _save_prompt(self, body, reset):
+        from lumine2_client import games as custom
+
+        session = self.console.session
+        game = body.get("game")
+        if not isinstance(game, str) or game not in session.games:
+            raise ConsoleError("Unknown game", 400)
+        try:
+            if reset:
+                custom.delete_edited_prompt(game)
+            else:
+                custom.save_edited_prompt(game, body.get("text"))
+            prompt = prompt_details(game, session.games)
+        except ValueError as exc:
+            raise ConsoleError(str(exc), 400) from None
+        except OSError as exc:
+            raise ConsoleError(f"Could not save the prompt: {_short_error(exc)}", 500) from None
+        if reset:
+            note = "restored the original prompt"
+        else:
+            note = "saved an edited prompt" if prompt["edited"] else "prompt matches the original again"
+        self.console.hub.log(f"Console: {game}: {note}", "info")
+        self.console.hub.publish("settings", session.public_settings())
+        return prompt
 
 
 class ConsoleServer(ThreadingHTTPServer):
