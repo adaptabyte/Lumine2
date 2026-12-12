@@ -100,6 +100,7 @@
         <div class="list">
           <div class="task-text" id="taskText">&nbsp;</div>
           <button class="row link tap" id="taskBtn"><span class="row-label">Change Task…</span></button>
+          <button class="row link tap" id="promptBtn"><span class="row-label">Edit Game Prompt…</span><span class="row-value" id="promptState"></span></button>
         </div>
       </section>
     </div>
@@ -213,6 +214,7 @@
       <div class="list"><textarea class="field mono" id="gControls" rows="12" maxlength="8000" spellcheck="false" autocapitalize="off" aria-label="Controls"
         placeholder="Movement&#10;Move left: A&#10;Move right: D&#10;Jump: Space&#10;&#10;Combat&#10;Attack: LB&#10;Heal (hold): Q"></textarea></div>
       <div class="group-footer key-check" id="gKeyCheck"></div>
+      <div class="group-footer" id="gPromptNote" hidden>This game’s prompt has been edited, and Lumine2 reads the name and controls written there. Changes to them here apply once you restore its original prompt.</div>
       <div class="group-footer">One action per line, as <b>Action: keys</b>. Lumine2 reads this list as the game's manual, so use the keys your game is set to. Keys on “Move” lines are let go between steps, so the character doesn’t keep running.
         <button class="text-btn inline" id="gKeysBtn" aria-expanded="false">Key Names</button></div>
       <div class="key-grid" id="gKeyNames" hidden></div>
@@ -227,6 +229,34 @@
     </section>
     <section id="gCopyNote">
       <div class="group-footer">Built-in games stay as they are. Saving makes a custom copy you can change.</div>
+    </section>
+  </div>
+</div>
+
+<div class="sheet" id="promptSheet" role="dialog" aria-modal="true" aria-labelledby="promptTitle" hidden>
+  <div class="grabber"></div>
+  <div class="sheet-head">
+    <button class="bar-btn left" data-close>Cancel</button>
+    <h2 id="promptTitle">Game Prompt</h2>
+    <button class="bar-btn strong right" id="promptSave">Save</button>
+  </div>
+  <div class="sheet-body">
+    <section>
+      <div class="group-header" id="promptHeader">Prompt</div>
+      <div class="list">
+        <textarea class="field mono" id="promptInput" rows="16" spellcheck="false" autocapitalize="off" autocomplete="off" aria-label="Game prompt"></textarea>
+        <button class="row link tap" id="promptTips"><span class="row-label">Add a Tips Section</span><svg class="plus"><use href="#i-plus"/></svg></button>
+      </div>
+      <div class="group-footer key-check" id="promptCheck"></div>
+      <div class="group-footer">Lumine2 reads this prompt when it starts, followed by its mode and your task. To steer how it plays, add rules, tips or strategies in plain sentences, for example in a Tips section at the end. Keep the output format and key names as they are.</div>
+    </section>
+    <section id="promptRunSection" hidden>
+      <div class="list"><button class="row link tap" id="promptRestart"><span class="row-label">Save and Restart Lumine2</span></button></div>
+      <div class="group-footer">Lumine2 keeps the prompt it started with until it restarts. Restarting gives it a fresh memory.</div>
+    </section>
+    <section id="promptResetSection" hidden>
+      <div class="list"><button class="row tap destructive" id="promptReset"><span class="row-label">Restore Original Prompt</span></button></div>
+      <div class="group-footer" id="promptPath"></div>
     </section>
   </div>
 </div>

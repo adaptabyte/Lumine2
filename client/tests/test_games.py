@@ -122,6 +122,60 @@ class CustomGameTests(unittest.TestCase):
         self.assertEqual(games.movement_keys("Move left (hold): left\nMove right: Right or D"), ["Left", "Right", "D"])
 
 
+class EditedPromptTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        patcher = patch.object(games, "USER_GAME_ROOT", Path(self.directory.name) / "games")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def load(self, game, mode="reasoning"):
+        output = io.StringIO()
+        with redirect_stdout(output):
+            template = cli.load_prompt(game, mode)
+        return template, output.getvalue()
+
+    def test_edited_prompt_replaces_the_builtin_one_until_restored(self):
+        original, _ = self.load("genshin_impact_en")
+        edited = games.original_game_prompt("genshin_impact_en")[0] + "\n\n**Tips**\n- Never open the Wish screen."
+        self.assertTrue(games.save_edited_prompt("genshin_impact_en", edited.replace("\n", "\r\n")))
+        template, printed = self.load("genshin_impact_en")
+        self.assertIn("- Never open the Wish screen.\n\n**Operating mode**", template)
+        self.assertIn("(edited)", printed)
+        self.assertNotIn("\r", template)
+        prompt = cli.build_system_prompt(template, "Find the Statue of the Seven", history_rounds=15)
+        self.assertIn("Find the Statue of the Seven", prompt)
+        games.delete_edited_prompt("genshin_impact_en")
+        self.assertEqual(self.load("genshin_impact_en")[0], original)
+
+    def test_saving_the_original_text_removes_the_edit(self):
+        text, _ = games.original_game_prompt("genshin_impact_cn")
+        games.save_edited_prompt("genshin_impact_cn", text + "\n额外提示")
+        self.assertTrue(games.has_edited_prompt("genshin_impact_cn"))
+        self.assertFalse(games.save_edited_prompt("genshin_impact_cn", "\n" + text + "\n\n"))
+        self.assertFalse(games.has_edited_prompt("genshin_impact_cn"))
+
+    def test_invalid_prompts_are_refused(self):
+        for text in ("", "  \n ", None, "x" * (games.MAX_PROMPT + 1)):
+            with self.subTest(text=text if text is None else len(text)), self.assertRaises(ValueError):
+                games.save_edited_prompt("genshin_impact_en", text)
+        with self.assertRaises(ValueError):
+            games.edited_prompt_path("../config")
+        with self.assertRaises(ValueError):
+            games.save_edited_prompt("no_such_game_en", "text")
+
+    def test_custom_game_prompt_is_edited_and_deleted_with_the_game(self):
+        game = games.save_user_game({"name": "Test Platformer", "controls": CONTROLS}, taken=cli.list_games())
+        text, path = games.original_game_prompt(game)
+        self.assertIn("Test Platformer", text)
+        self.assertEqual(path.suffix, ".json")
+        games.save_edited_prompt(game, text + "\n\n**Tips**\n- Dash through spikes.")
+        self.assertIn("Dash through spikes", self.load(game, "instant")[0])
+        games.delete_user_game(game)
+        self.assertFalse(games.has_edited_prompt(game))
+
+
 class HollowKnightTests(unittest.TestCase):
     def test_builtin_hollow_knight(self):
         self.assertIn("hollow_knight_en", cli.list_games())

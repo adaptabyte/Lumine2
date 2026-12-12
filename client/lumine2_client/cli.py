@@ -161,21 +161,18 @@ def select_game(args, games):
 
 
 def load_prompt(game, mode):
-    """Join the shared game prompt with the ending for the server-selected mode."""
-    game_path = GAME_ROOT / f"{game}.txt"
+    """Join the shared game prompt (or its edited copy in games/prompts/) with
+    the ending for the server-selected mode."""
+    from lumine2_client.games import game_prompt
+
     suffix = "" if prompt_language(game) == "zh" else f".{prompt_language(game)}"
     mode_path = MODE_ROOT / f"{mode}{suffix}.txt"
-    if game_path.is_file():
-        body = game_path.read_text(encoding="utf-8-sig").rstrip()
-    else:
-        from lumine2_client.games import USER_GAME_ROOT, user_game_prompt
-
-        body = user_game_prompt(game)
-        game_path = USER_GAME_ROOT / f"{game}.json"
+    body, game_path, edited = game_prompt(game)
     if not body:
         raise ValueError(f"Empty system prompt: {game_path}")
     ending = mode_path.read_text(encoding="utf-8-sig").strip()
-    print(f"Using game prompt ({mode} mode): {game_path} + {mode_path.name}", flush=True)
+    note = " (edited)" if edited else ""
+    print(f"Using game prompt{note} ({mode} mode): {game_path} + {mode_path.name}", flush=True)
     return body + "\n\n" + ending
 
 
