@@ -96,9 +96,11 @@ const KEY_LABEL = {
 };
 const keyLabel = (key) => KEY_LABEL[String(key).toLowerCase()] || String(key).toUpperCase();
 
-const GAME_NAMES = { genshin_impact: "Genshin Impact", cyberpunk_2077: "Cyberpunk 2077", spider_man_2: "Spider-Man 2" };
+const GAME_NAMES = { genshin_impact: "Genshin Impact", cyberpunk_2077: "Cyberpunk 2077", spider_man_2: "Spider-Man 2", hollow_knight: "Hollow Knight" };
 function gameName(game) {
   if (!game) return { name: "No game", lang: "" };
+  const info = ((S.settings || {}).game_info || {})[game];
+  if (info && info.name) return { name: info.name, lang: info.custom ? "Custom" : info.lang || "" };
   const match = game.match(/^(.*?)[_-](en|cn|zh)$/);
   const base = match ? match[1] : game;
   const name = GAME_NAMES[base] || base.split(/[_-]/).map((w) => w.charAt(0).toUpperCase() + w.slice(1)).join(" ");
@@ -1057,14 +1059,25 @@ function renderSettings() {
     : `Empty: using ${settings.server_effective || "MODEL_API_URL"} from the environment.`;
   const running = active();
   const games = settings.games || [];
-  $("gameList").replaceChildren(...games.map((game) => {
+  const info = settings.game_info || {};
+  // By name; a game's custom copies after the built-in one.
+  const order = (game) => [gameName(game).name.toLowerCase(), info[game] && info[game].custom ? 1 : 0, gameName(game).lang];
+  const sorted = [...games].sort((a, b) => {
+    const x = order(a), y = order(b);
+    return x[0].localeCompare(y[0]) || x[1] - y[1] || x[2].localeCompare(y[2]);
+  });
+  $("gameList").replaceChildren(...sorted.map((game) => {
     const { name, lang } = gameName(game);
     const on = game === settings.game;
-    return el("button", { class: "row tap", role: "radio", "aria-checked": on, disabled: running,
-      onclick: () => saveSettings({ game }) },
-    el("span", { class: "row-label" }, name, lang ? el("span", { class: "row-sub", text: lang }) : null),
-    on ? icon("check", "check") : null);
-  }));
+    const editable = info[game] && info[game].editable;
+    return el("div", { class: "row game-row" },
+      el("button", { class: "game-pick", role: "radio", "aria-checked": on, disabled: running,
+        onclick: () => saveSettings({ game }) },
+      el("span", { class: "row-label" }, name, lang ? el("span", { class: "row-sub", text: lang }) : null),
+      on ? icon("check", "check") : null),
+      editable ? el("button", { class: "info-btn", "aria-label": `${name} controls`, onclick: () => openGameSheet(game) }, icon("info")) : null);
+  }), el("button", { class: "row link tap", onclick: () => openGameSheet(null) },
+    el("span", { class: "row-label", text: "Add Game…" }), icon("plus", "plus")));
   const seg = $("sizeSeg");
   const labels = { "640x360": "360p", "864x480": "480p", "960x540": "540p", "1280x720": "720p" };
   seg.querySelectorAll("button").forEach((b) => b.remove());
@@ -1128,6 +1141,200 @@ $("serverInput").addEventListener("keydown", (e) => { if (e.key === "Enter") e.t
 $("testBtn").addEventListener("click", testServer);
 $("mouseToggle").addEventListener("change", (e) => saveSettings({ mouse_pause: e.target.checked }));
 $("settingsBtn").addEventListener("click", () => { openSheet($("settingsSheet")); if (!active()) testServer(); });
+
+/* ---------------------------------------------------------------- games */
+
+// Common names people write for keys, and the name the model uses.
+const KEY_ALIASES = {
+  lmb: "LB", leftclick: "LB", mouse1: "LB", lclick: "LB", rmb: "RB", rightclick: "RB", mouse2: "RB", rclick: "RB",
+  mmb: "MB", middleclick: "MB", mouse3: "MB", escape: "Esc", control: "Ctrl", lctrl: "Ctrl", lshift: "Shift",
+  lalt: "Alt", return: "Enter", spacebar: "Space", capslock: "Caps", del: "Delete", ins: "Insert", pgup: "PageUp",
+  pgdn: "PageDown", pageup: "PageUp", pagedown: "PageDown", arrowup: "Up", arrowdown: "Down", arrowleft: "Left",
+  arrowright: "Right", "↑": "Up", "↓": "Down", "←": "Left", "→": "Right", bksp: "Backspace", prtsc: "PrintScreen",
+  0: "Zero", 1: "One", 2: "Two", 3: "Three", 4: "Four", 5: "Five", 6: "Six", 7: "Seven", 8: "Eight", 9: "Nine",
+};
+const NOT_KEYS = new Set(["+", "/", "or", "and", "then", "&", "|", "-"]);
+
+// Keys on "Action: keys" lines that the model can't press. Long lines are
+// notes, not bindings, and are skipped; so are mouse axes like wheel>0.
+function checkControls(text, keyNames) {
+  const known = new Set(keyNames.map((k) => k.toLowerCase()));
+  const problems = [];
+  let bindings = 0;
+  text.split("\n").forEach((line, index) => {
+    for (const part of line.split(/\s+\/\s+/)) {
+      const at = part.indexOf(":");
+      if (at < 0) continue;
+      const action = part.slice(0, at).trim(), value = part.slice(at + 1).trim();
+      if (!action || !value || action.length > 60 || value.length > 60) continue;
+      bindings += 1;
+      for (let token of value.replace(/\([^)]*\)/g, " ").split(/\s+/)) {
+        if (token.length > 1) token = token.replace(/[,;.]+$/, "");
+        const lower = token.toLowerCase();
+        if (!token || NOT_KEYS.has(lower) || known.has(lower) || /^(wheel|dx|dy)\s*[<>=]/i.test(token)) continue;
+        if (problems.length < 6) problems.push({ line: index + 1, token, fix: KEY_ALIASES[lower] });
+      }
+    }
+  });
+  return { problems, bindings };
+}
+
+function renderKeyCheck() {
+  const node = $("gKeyCheck");
+  const text = $("gControls").value;
+  const { problems, bindings } = checkControls(text, (S.settings || {}).key_names || []);
+  if (!text.trim()) { node.replaceChildren(); return; }
+  if (!problems.length) {
+    node.replaceChildren(el("div", { class: "ok" }, icon("checkcircle"),
+      el("span", { text: bindings ? `${bindings} binding${bindings === 1 ? "" : "s"}, every key is one Lumine2 can press.` : "No “Action: keys” lines yet." })));
+    return;
+  }
+  node.replaceChildren(...problems.map((p) => el("div", { class: "bad" }, icon("warn"),
+    el("span", {}, `Line ${p.line}: `, el("code", { text: p.token }), " isn't a key Lumine2 can press.",
+      p.fix ? [" Use ", el("code", { text: p.fix }), "."] : " Tap Key Names for the list."))));
+}
+
+const G = { game: null, custom: false, deleteArmed: false, deleteTimer: null };
+
+async function openGameSheet(game) {
+  const settings = S.settings || {};
+  G.game = game;
+  G.custom = false;
+  G.deleteArmed = false;
+  let data = { name: "", process_name: "", controls: "", instruction: "" };
+  if (game) {
+    try {
+      const response = await fetch(`/api/game/${encodeURIComponent(game)}`);
+      const body = await response.json();
+      if (!response.ok) throw new Error(body.error || `HTTP ${response.status}`);
+      data = body;
+      G.custom = !!body.custom;
+    } catch (err) {
+      toast(err.message, "bad", "warn");
+      return;
+    }
+  }
+  $("gameTitle").textContent = !game ? "New Game" : data.name;
+  $("gameSave").textContent = game && !G.custom ? "Save Copy" : "Save";
+  $("gName").value = data.name || "";
+  $("gProgram").value = data.process_name || "";
+  $("gControls").value = data.controls || "";
+  $("gTask").value = data.instruction || "";
+  $("gPrograms").replaceChildren();
+  $("gPick").hidden = !settings.programs_supported;
+  $("gDeleteSection").hidden = !G.custom;
+  $("gCopyNote").hidden = !game || G.custom;
+  resetDelete();
+  $("gKeyNames").hidden = true;
+  $("gKeysBtn").setAttribute("aria-expanded", "false");
+  renderKeyCheck();
+  updateGameSave();
+  openSheet($("gameSheet"));
+  autosize($("gTask"));
+}
+
+function updateGameSave() {
+  $("gameSave").disabled = !$("gName").value.trim() || !$("gControls").value.trim();
+}
+
+async function saveGame() {
+  const button = $("gameSave");
+  const body = {
+    name: $("gName").value.trim(), process_name: $("gProgram").value.trim(),
+    controls: $("gControls").value.replace(/\s+$/, ""), instruction: $("gTask").value.trim(),
+  };
+  if (G.custom) body.game = G.game;
+  button.disabled = true;
+  try {
+    await post("/api/games/save", body);
+    closeSheet($("gameSheet"));
+    toast(G.custom ? "Game saved" : `${body.name} added`, "ok", "checkcircle");
+  } catch (err) {
+    toast(err.message, "bad", "warn");
+  } finally {
+    updateGameSave();
+  }
+}
+
+function resetDelete() {
+  clearTimeout(G.deleteTimer);
+  G.deleteArmed = false;
+  const button = $("gDelete");
+  button.classList.remove("confirm");
+  button.querySelector(".row-label").textContent = "Delete Game";
+}
+
+async function deleteGame() {
+  if (!G.deleteArmed) {
+    G.deleteArmed = true;
+    const button = $("gDelete");
+    button.classList.add("confirm");
+    button.querySelector(".row-label").textContent = "Tap Again to Delete";
+    G.deleteTimer = setTimeout(resetDelete, 3500);
+    return;
+  }
+  resetDelete();
+  try {
+    await post("/api/games/delete", { game: G.game });
+    closeSheet($("gameSheet"));
+    toast("Game deleted", "ok", "checkcircle");
+  } catch (err) {
+    toast(err.message, "bad", "warn");
+  }
+}
+
+async function pickProgram() {
+  const list = $("gPrograms");
+  list.replaceChildren(el("div", { class: "row note" }, el("span", { class: "spinner" }), "Looking for open windows…"));
+  try {
+    const response = await fetch("/api/windows");
+    const body = await response.json();
+    if (!body.supported) throw new Error(body.error || "Only available on Windows");
+    if (!body.programs.length) {
+      list.replaceChildren(el("div", { class: "row note", text: "No game windows found. Open the game, then try again." }));
+      return;
+    }
+    list.replaceChildren(...body.programs.map((p) => el("button", { class: "row tap", onclick: () => {
+      $("gProgram").value = p.process;
+      if (!$("gName").value.trim()) $("gName").value = p.title;
+      list.replaceChildren();
+      updateGameSave();
+    } }, el("span", { class: "row-label" }, el("span", { class: "mono-inline", text: p.process }), el("span", { class: "row-sub", text: p.title })))));
+  } catch (err) {
+    list.replaceChildren(el("div", { class: "row note", text: `Can't list programs: ${err.message}` }));
+  }
+}
+
+function toggleKeyNames() {
+  const grid = $("gKeyNames");
+  const open = grid.hidden;
+  grid.hidden = !open;
+  $("gKeysBtn").setAttribute("aria-expanded", String(open));
+  if (open && !grid.childElementCount) {
+    grid.replaceChildren(...((S.settings || {}).key_names || []).map((key) => el("button", {
+      type: "button", title: `Insert ${key}`, onclick: () => insertKey(key),
+    }, key)));
+  }
+}
+
+function insertKey(key) {
+  const area = $("gControls");
+  const start = area.selectionStart ?? area.value.length, end = area.selectionEnd ?? start;
+  const before = area.value.slice(0, start);
+  const pad = before && !/[\s:]$/.test(before) ? " " : before.endsWith(":") ? " " : "";
+  area.setRangeText(pad + key, start, end, "end");
+  area.focus({ preventScroll: true });
+  renderKeyCheck();
+  updateGameSave();
+}
+
+$("gameSave").addEventListener("click", saveGame);
+$("gDelete").addEventListener("click", deleteGame);
+$("gPick").addEventListener("click", pickProgram);
+$("gKeysBtn").addEventListener("click", toggleKeyNames);
+$("gControls").addEventListener("input", () => { renderKeyCheck(); updateGameSave(); });
+$("gName").addEventListener("input", updateGameSave);
+$("gTask").addEventListener("input", (e) => autosize(e.target));
 
 /* ---------------------------------------------------------------- sheets */
 

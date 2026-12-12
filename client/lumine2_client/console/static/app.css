@@ -538,3 +538,41 @@ button, a, label { touch-action: manipulation; }
 #stats { display: flex; flex-direction: column; gap: 12px; }
 .task-text + .row::before { content: ""; position: absolute; top: 0; left: 16px; right: 0; height: 0.5px; background: var(--sep-strong); }
 .chart-wrap text.halo { fill: var(--label); font-weight: 600; paint-order: stroke; stroke: var(--card); stroke-width: 4px; stroke-linejoin: round; }
+
+/* Games ------------------------------------------------------------------------- */
+.game-row { padding: 0; gap: 0; }
+.game-pick { flex: 1; min-width: 0; display: flex; align-items: center; gap: 12px; padding: 11px 4px 11px 16px; min-height: 44px; text-align: left; border-radius: 0; }
+.game-pick:active:not(:disabled) { background: var(--fill); }
+.game-pick:disabled { color: var(--label-2); }
+.info-btn { flex: none; width: 46px; min-height: 44px; align-self: stretch; display: grid; place-items: center; color: var(--blue); border-radius: 0; }
+.info-btn svg { width: 22px; height: 22px; }
+.info-btn:active { opacity: 0.4; }
+.row.link .plus { width: 18px; height: 18px; flex: none; }
+.row.destructive { color: var(--red); justify-content: center; }
+.row.destructive .row-label { flex: none; }
+.row.destructive.confirm { font-weight: 600; }
+.inline-icon svg { width: 15px; height: 15px; vertical-align: -3px; color: var(--blue); }
+.input-row .input-key { width: 84px; flex: none; font-size: 17px; letter-spacing: -0.022em; }
+.input-row + .input-row::before, .input-row + .row::before, #gPrograms .row::before {
+  content: ""; position: absolute; top: 0; left: 16px; right: 0; height: 0.5px; background: var(--sep-strong);
+}
+.input-row { position: relative; }
+#gPrograms { position: relative; }
+#gPrograms:empty { display: none; }
+#gPrograms .row { font-size: 16px; }
+#gPrograms .row-sub { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#gPrograms .note { padding: 11px 16px; font-size: 15px; color: var(--label-2); display: flex; align-items: center; gap: 8px; }
+.field.mono, textarea.field.mono { font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; font-size: 14px; line-height: 1.5; letter-spacing: 0; }
+textarea#gControls { min-height: 240px; }
+.text-btn.inline { padding: 0 2px; font-size: 13px; }
+.key-check { display: flex; flex-direction: column; gap: 3px; }
+.key-check .ok, .key-check .bad { display: flex; align-items: flex-start; gap: 6px; }
+.key-check svg { width: 14px; height: 14px; flex: none; margin-top: 2px; }
+.key-check .ok svg { color: var(--green); }
+.key-check .bad svg { color: var(--orange); }
+.key-check .bad { color: var(--label); }
+.key-check code { font: 600 12px ui-monospace, "SF Mono", Menlo, Consolas, monospace; background: var(--fill); padding: 1px 5px; border-radius: 5px; }
+.key-grid { display: flex; flex-wrap: wrap; gap: 6px; padding: 10px 4px 0; }
+.key-grid button { font: 500 13px ui-monospace, "SF Mono", Menlo, Consolas, monospace; padding: 5px 9px; border-radius: 7px; background: var(--card); box-shadow: var(--shadow), 0 0 0 0.5px var(--sep); color: var(--label); min-width: 30px; }
+.key-grid button:active { background: var(--fill); }
+.mono-inline { font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; font-size: 15px; }

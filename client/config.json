@@ -31,6 +31,11 @@
       "instruction": "Progress through the main storyline",
       "handoff_release_keys": ["W", "A", "S", "D"],
       "process_name": "Spider-Man2.exe"
+    },
+    "hollow_knight_en": {
+      "instruction": "Explore Hallownest, defeat enemies and progress through the game",
+      "handoff_release_keys": ["Left", "Right"],
+      "process_name": "hollow_knight.exe"
     }
   }
 }

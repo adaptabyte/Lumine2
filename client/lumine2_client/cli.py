@@ -126,8 +126,13 @@ def prompt_language(game):
 
 
 def list_games():
-    """Prompt names in prompts/games/, which are also the game names in config.json."""
-    return sorted((path.stem for path in GAME_ROOT.glob("*.txt")), key=str.casefold)
+    """Prompt names in prompts/games/, which are also the game names in config.json,
+    plus custom games from <client>/games/ (see lumine2_client.games)."""
+    from lumine2_client.games import list_user_games
+
+    builtin = [path.stem for path in GAME_ROOT.glob("*.txt")]
+    custom = [game for game in list_user_games() if game not in builtin]
+    return sorted(builtin + custom, key=str.casefold)
 
 
 def select_game(args, games):
@@ -160,7 +165,13 @@ def load_prompt(game, mode):
     game_path = GAME_ROOT / f"{game}.txt"
     suffix = "" if prompt_language(game) == "zh" else f".{prompt_language(game)}"
     mode_path = MODE_ROOT / f"{mode}{suffix}.txt"
-    body = game_path.read_text(encoding="utf-8-sig").rstrip()
+    if game_path.is_file():
+        body = game_path.read_text(encoding="utf-8-sig").rstrip()
+    else:
+        from lumine2_client.games import USER_GAME_ROOT, user_game_prompt
+
+        body = user_game_prompt(game)
+        game_path = USER_GAME_ROOT / f"{game}.json"
     if not body:
         raise ValueError(f"Empty system prompt: {game_path}")
     ending = mode_path.read_text(encoding="utf-8-sig").strip()

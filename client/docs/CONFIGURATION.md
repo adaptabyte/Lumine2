@@ -282,4 +282,19 @@ The system prompt has two parts:
 
 After joining them, `<instruction>` is replaced with the task objective and `<history_rounds>` with the server's `reasoning_history_rounds`.
 
+<a id="custom-games"></a>
+
+**Custom games:** A game needs only its name, its controls and, optionally, its program and default task. Add one in the Lumine2 Console (Settings → Add Game…) or write `games/<name>_en.json` in the client folder (next to `config.json`):
+
+```json
+{
+  "name": "Hollow Knight",
+  "process_name": "hollow_knight.exe",
+  "instruction": "Explore Hallownest, defeat enemies and progress through the game",
+  "controls": "Movement\nMove left: Left\nMove right: Right\nJump (hold to jump higher): Z\n\nCombat\nAttack: X"
+}
+```
+
+Run it with `--game <name>_en` like a built-in game. Its system prompt is [prompts/templates/game.en.txt](../prompts/templates/game.en.txt), the shared part of the built-in English prompts, with `<game_name>` and `<controls>` filled in, so it pairs with the English mode endings. Write controls as `Action: keys` lines using the protocol key names (`A`–`Z`, `One`, `Space`, `Shift`, `Left`, `LB` and so on: the keys of `FORMAT_MAPPING` in `lumine2_client/model/action_protocol.py`, also listed under Key Names in the console). Keys on lines that start with `Move` are released at batch handoff; set `handoff_release_keys` in the file to choose them yourself. Settings for the same name under `games` in `config.json` take precedence over the file.
+
 **Adding or customizing prompts:** To add a new game, copy an existing file in `prompts/games/` to `prompts/games/<game>_en.txt` (or `_cn.txt`) and adapt its controls and gameplay section. We recommend matching the system prompt language to the game's in-game language. You can also freely customize or expand any system prompt—for example, by adding game-specific knowledge, mechanics, tips, or strategies—to steer the agent's behavior and improve its performance.

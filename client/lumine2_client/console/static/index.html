@@ -33,6 +33,8 @@
   <symbol id="i-arrow" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" d="M5 12h13m-5-5.5L18.5 12 13 17.5"/></symbol>
   <symbol id="i-game" viewBox="0 0 24 24"><path fill="currentColor" d="M7.5 6h9a5.5 5.5 0 0 1 5.4 6.6l-.9 4.4a2.6 2.6 0 0 1-4.5 1.2L14.8 16H9.2l-1.7 2.2A2.6 2.6 0 0 1 3 17l-.9-4.4A5.5 5.5 0 0 1 7.5 6zm0 3.2c-.4 0-.8.4-.8.8v1h-1c-.4 0-.8.4-.8.8s.4.8.8.8h1v1c0 .4.4.8.8.8s.8-.4.8-.8v-1h1c.4 0 .8-.4.8-.8s-.4-.8-.8-.8h-1v-1c0-.4-.4-.8-.8-.8zm8.8 1a1 1 0 1 0 0 2 1 1 0 0 0 0-2zm2 2.4a1 1 0 1 0 0 2 1 1 0 0 0 0-2z"/></symbol>
   <symbol id="i-bubble" viewBox="0 0 24 24"><path fill="currentColor" d="M12 3c5 0 9 3.4 9 7.7s-4 7.7-9 7.7c-.9 0-1.8-.1-2.6-.3L5 20.4c-.5.3-1.1-.2-.9-.8l1-3.2C3.8 15 3 13 3 10.7 3 6.4 7 3 12 3z"/></symbol>
+  <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.2" fill="none" stroke="currentColor" stroke-width="1.7"/><circle cx="12" cy="7.7" r="1.25" fill="currentColor"/><path stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M12 11v5.8"/></symbol>
+  <symbol id="i-plus" viewBox="0 0 24 24"><path stroke="currentColor" stroke-width="2.2" stroke-linecap="round" d="M12 5v14M5 12h14"/></symbol>
   <symbol id="i-list" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M9 6h11M9 12h11M9 18h11"/><circle cx="4.5" cy="6" r="1.4" fill="currentColor"/><circle cx="4.5" cy="12" r="1.4" fill="currentColor"/><circle cx="4.5" cy="18" r="1.4" fill="currentColor"/></symbol>
 </svg>
 
@@ -169,6 +171,7 @@
     <section>
       <div class="group-header">Game</div>
       <div class="list" id="gameList"></div>
+      <div class="group-footer">Add any PC game by naming it and listing its keys. Tap <span class="inline-icon"><svg><use href="#i-info"/></svg></span> to see or change a game's controls.</div>
     </section>
     <section>
       <div class="group-header">Frame size</div>
@@ -184,6 +187,46 @@
     </section>
     <section>
       <div class="group-footer" id="aboutNote" style="text-align:center"></div>
+    </section>
+  </div>
+</div>
+
+<div class="sheet" id="gameSheet" role="dialog" aria-modal="true" aria-labelledby="gameTitle" hidden>
+  <div class="grabber"></div>
+  <div class="sheet-head">
+    <button class="bar-btn left" data-close>Cancel</button>
+    <h2 id="gameTitle">New Game</h2>
+    <button class="bar-btn strong right" id="gameSave">Save</button>
+  </div>
+  <div class="sheet-body">
+    <section>
+      <div class="list">
+        <label class="input-row"><span class="input-key">Name</span><input class="field" id="gName" maxlength="80" autocomplete="off" spellcheck="false" placeholder="Hollow Knight"></label>
+        <label class="input-row"><span class="input-key">Program</span><input class="field mono" id="gProgram" maxlength="260" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="game.exe"></label>
+        <button class="row link tap" id="gPick"><span class="row-label">Choose a Running Program…</span></button>
+        <div id="gPrograms"></div>
+      </div>
+      <div class="group-footer" id="gProgramNote">The game's program on the PC. Lumine2 brings its window to the front and watches only that window. Leave it empty to click into the game yourself as the run starts.</div>
+    </section>
+    <section>
+      <div class="group-header">Controls</div>
+      <div class="list"><textarea class="field mono" id="gControls" rows="12" maxlength="8000" spellcheck="false" autocapitalize="off" aria-label="Controls"
+        placeholder="Movement&#10;Move left: A&#10;Move right: D&#10;Jump: Space&#10;&#10;Combat&#10;Attack: LB&#10;Heal (hold): Q"></textarea></div>
+      <div class="group-footer key-check" id="gKeyCheck"></div>
+      <div class="group-footer">One action per line, as <b>Action: keys</b>. Lumine2 reads this list as the game's manual, so use the keys your game is set to. Keys on “Move” lines are let go between steps, so the character doesn’t keep running.
+        <button class="text-btn inline" id="gKeysBtn" aria-expanded="false">Key Names</button></div>
+      <div class="key-grid" id="gKeyNames" hidden></div>
+    </section>
+    <section>
+      <div class="group-header">Default task</div>
+      <div class="list"><textarea class="field" id="gTask" rows="2" maxlength="600" placeholder="Explore and make progress in the game" aria-label="Default task"></textarea></div>
+      <div class="group-footer">What Lumine2 works toward when you start without writing a task.</div>
+    </section>
+    <section id="gDeleteSection">
+      <div class="list"><button class="row tap destructive" id="gDelete"><span class="row-label">Delete Game</span></button></div>
+    </section>
+    <section id="gCopyNote">
+      <div class="group-footer">Built-in games stay as they are. Saving makes a custom copy you can change.</div>
     </section>
   </div>
 </div>
