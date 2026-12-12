@@ -64,6 +64,18 @@ Match the API port to Server in step 2. `--start-delay 5` waits five seconds bef
 
 Client connects to the already-running service specified by `MODEL_API_URL` and loads the Cyberpunk 2077 prompt. Switch to the game window during the countdown; stop with **Ctrl+F12** or **Ctrl+C**. Set tasks and process names in [config.json](config.json), or use `--game`, `--instruction` and `--process-name`.
 
+### Control it from your phone: Lumine2 Console
+
+The console is a web page for running the client without the terminal: start, pause, resume and stop the agent, change its task, and see what it does. It shows the frame the model saw with the keys and mouse movement it played, its thoughts, every step with its six action slices, and the step time split into prefill, decode and network.
+
+```powershell
+.\console.cmd --server "http://127.0.0.1:8000/v1/chat/completions"
+```
+
+Run it from `client/` on the game PC, then open the address it prints (port 8790) on a phone or any browser on your network. `console.cmd` asks for administrator rights like the client, installs the client on first use, and allows TCP 8790 from the local network and Tailscale in Windows Firewall. `--server` is remembered in `console.json`; without it the console uses `MODEL_API_URL` from `.env`. On iPhone, Share → Add to Home Screen opens it as a full-screen app.
+
+Pause releases every key and mouse button and keeps the model's memory, so Resume carries on. A new task restarts the agent with a fresh memory. Ctrl+F12 on the game PC still stops it. To try the page without a game, `python -m lumine2_client.console --demo <folder of screenshots>` replays images and sends no input. The console has no login: anyone who can reach port 8790 can control the game, so keep it on your own network.
+
 ### Connect to an alternative inference service
 
 Use `--model-api-url` to select a compatible service for one run. The standard setup starts and connects to the official SASH Server. The option accepts a server root, a `/v1` root, or a complete `/v1/chat/completions` or `/chat/completions` URL. This command connects to a compatible local service already running on port 8765.
@@ -114,12 +126,14 @@ The client reads the operating mode from the server; no extra mode flag is neede
 client/
 ├── install.ps1       Environment and dependency setup (Windows)
 ├── install.sh        Environment setup and desktop checks (Linux)
+├── console.cmd       Lumine2 Console launcher (Windows)
 ├── lumine2_client/
 │   ├── run.py                Real-time evaluation scheduler
 │   ├── cli.py                Arguments, prompt assembly, placeholder replacement and startup
 │   ├── paths.py              Configuration and resource paths
 │   ├── config.py             Read, validate and apply config.json
 │   ├── step_log.py           Asynchronous JSONL logging
+│   ├── console/              Lumine2 Console: web UI (app.py), demo game (demo.py), page (static/)
 │   ├── model/
 │   │   ├── client.py         HTTP, server validation, history cache and connection cleanup
 │   │   ├── inference.py      Frame encoding, single-step inference, results and interruptions

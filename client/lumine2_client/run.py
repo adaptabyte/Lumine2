@@ -113,6 +113,11 @@ def run_loop(game, model_client, args, fout, *, system_prompt):
     continuity = ActionContinuity(settings, args.action_profile) if settings.mode == "adaptive" else None
     latency = LatencyEstimate() if continuity is not None else None
     requested_at = 0.0
+    # Optional hooks for an embedding UI (lumine2_client.console): a set event
+    # pauses the agent exactly like a user mouse takeover, and the observer
+    # sees every record as it changes. Plain command-line runs set neither.
+    control = getattr(args, "control", None)
+    observer = getattr(args, "observer", None)
 
     inference_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="general-game-inference")
     action_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="general-game-action")
@@ -127,6 +132,14 @@ def run_loop(game, model_client, args, fout, *, system_prompt):
     recovery_record = None
     retry = RetryBackoff()
     started = time.perf_counter()
+
+    def notify(kind, record):
+        if observer is None:
+            return
+        try:
+            observer(kind, record)
+        except Exception:
+            pass  # Observability must never stop the agent.
 
     def flush_records():
         # Preserve observation order for history/video readers, including an
@@ -157,23 +170,26 @@ def run_loop(game, model_client, args, fout, *, system_prompt):
 
     def collect_action():
         try:
-            executing.result()
-        except BaseException as exc:
-            active_record.update(action_status="interrupted",
-                                 action_error=f"{type(exc).__name__}: {exc}")
-            raise
+            try:
+                executing.result()
+            except BaseException as exc:
+                active_record.update(action_status="interrupted",
+                                     action_error=f"{type(exc).__name__}: {exc}")
+                raise
+            finally:
+                active_record.update(active_timing)
+                if "action_started_monotonic" in active_timing:
+                    active_record["action_started_elapsed_ms"] = (active_timing["action_started_monotonic"] - started) * 1000
+                if "action_slices_finished_monotonic" in active_timing:
+                    active_record["action_slices_finished_elapsed_ms"] = (
+                        active_timing["action_slices_finished_monotonic"] - started) * 1000
+                if "action_finished_monotonic" in active_timing:
+                    active_record["action_finished_elapsed_ms"] = (active_timing["action_finished_monotonic"] - started) * 1000
+            active_record.update(action_status="executed",
+                                 action_completed_at_unix=active_timing["action_finished_at_unix"],
+                                 action_completed_elapsed_ms=active_record["action_finished_elapsed_ms"])
         finally:
-            active_record.update(active_timing)
-            if "action_started_monotonic" in active_timing:
-                active_record["action_started_elapsed_ms"] = (active_timing["action_started_monotonic"] - started) * 1000
-            if "action_slices_finished_monotonic" in active_timing:
-                active_record["action_slices_finished_elapsed_ms"] = (
-                    active_timing["action_slices_finished_monotonic"] - started) * 1000
-            if "action_finished_monotonic" in active_timing:
-                active_record["action_finished_elapsed_ms"] = (active_timing["action_finished_monotonic"] - started) * 1000
-        active_record.update(action_status="executed",
-                             action_completed_at_unix=active_timing["action_finished_at_unix"],
-                             action_completed_elapsed_ms=active_record["action_finished_elapsed_ms"])
+            notify("action", active_record)
 
     def collect_response(future):
         thought, action, record = future.result()
@@ -189,6 +205,7 @@ def run_loop(game, model_client, args, fout, *, system_prompt):
             action_status="inference_error" if "error" in record else "empty_action",
         )
         records.append(record)
+        notify("response", record)
         return thought, action, record
 
     try:
@@ -196,16 +213,29 @@ def run_loop(game, model_client, args, fout, *, system_prompt):
         game.reset()
         with UserMouseGuard(pause_seconds=user_mouse_pause_secs) as mouse_guard:
             mouse_paused = False
+            if control is not None and control.is_set():
+                # Paused before the first frame: wait here so no request runs.
+                notify("paused", {"reason": "console"})
+                print("[Paused from the console] Waiting to start...", flush=True)
+                while control.is_set():
+                    game._wait(0.05)
+                notify("resumed", {})
             pending = submit_observation()
             while True:
                 game._check_stop()
                 logger.check()
-                if mouse_guard.is_paused():
+                console_paused = control is not None and control.is_set()
+                if console_paused or mouse_guard.is_paused():
                     if not mouse_paused:
                         mouse_paused = True
-                        pause_ms = int(round(user_mouse_pause_secs * 1000))
-                        print(f"[Paused: user mouse takeover ({pause_ms}ms idle wait)] "
-                              "Releasing inputs until clear...", flush=True)
+                        if console_paused:
+                            notify("paused", {"reason": "console"})
+                            print("[Paused from the console] Releasing inputs until resumed...", flush=True)
+                        else:
+                            notify("paused", {"reason": "mouse"})
+                            pause_ms = int(round(user_mouse_pause_secs * 1000))
+                            print(f"[Paused: user mouse takeover ({pause_ms}ms idle wait)] "
+                                  "Releasing inputs until clear...", flush=True)
                     if executing is not None:
                         wait((executing,), timeout=0.3)
                         if executing.done():
@@ -217,17 +247,20 @@ def run_loop(game, model_client, args, fout, *, system_prompt):
                     if queued is not None:
                         _, qrec = queued
                         qrec["action_status"] = "discarded"
+                        notify("action", qrec)
                         queued = None
                     if pending is not None and pending.done():
                         _, _, prec = collect_response(pending)
                         prec["action_status"] = "discarded"
+                        notify("action", prec)
                         pending = None
                     flush_records()
                     game._wait(0.02)
                     continue
                 elif mouse_paused:
                     mouse_paused = False
-                    print("[Resumed] User mouse idle; resuming control.", flush=True)
+                    notify("resumed", {})
+                    print("[Resumed] Resuming control.", flush=True)
 
                 if executing is not None and executing.done():
                     collect_action()
@@ -311,6 +344,7 @@ def run_loop(game, model_client, args, fout, *, system_prompt):
                     executing = action_executor.submit(_execute_batch, game, action, active_timing,
                                                         args.handoff_release_keys, pending, **handoff)
                     active_record["action_status"] = "executing"
+                    notify("executing", active_record)
 
                 flush_records()
                 futures = [future for future in (pending, executing) if future is not None]

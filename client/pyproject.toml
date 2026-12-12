@@ -30,9 +30,11 @@ classifiers = [
 
 [project.scripts]
 lumine2-client = "lumine2_client.run:main"
+lumine2-console = "lumine2_client.console.app:main"
 
 [tool.setuptools]
 packages = ["lumine2_client", "lumine2_client.model", "lumine2_client.env",
+            "lumine2_client.console",
             "lumine2_client.prompts", "lumine2_client.prompts.games",
             "lumine2_client.prompts.modes"]
 
@@ -42,3 +44,4 @@ packages = ["lumine2_client", "lumine2_client.model", "lumine2_client.env",
 [tool.setuptools.package-data]
 "lumine2_client.prompts.games" = ["*.txt"]
 "lumine2_client.prompts.modes" = ["*.txt"]
+"lumine2_client.console" = ["static/*"]
