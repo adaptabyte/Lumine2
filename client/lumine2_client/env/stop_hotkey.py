@@ -9,12 +9,15 @@ JOIN_SECONDS = 1  # how long leaving the controller waits for the watcher thread
 
 
 class StopController:
-    def __init__(self):
+    def __init__(self, *, hotkey=True):
         self.event = threading.Event()
         self.closed = threading.Event()
         self.thread = None
+        self.hotkey = hotkey
 
     def __enter__(self):
+        if not self.hotkey:
+            return self  # Stopped only through self.event (e.g. the console's demo mode).
         desktop, _ = platform_modules()
         chord_pressed, close_chord_reader = desktop.stop_chord_reader()
 

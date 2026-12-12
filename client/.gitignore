@@ -28,3 +28,4 @@ execution_data/
 .output-archive/
 .DS_Store
 Thumbs.db
+console.json

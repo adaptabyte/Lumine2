@@ -258,6 +258,10 @@ class ModelClient:
             decode_started = perf_counter()
             body = orjson.loads(resp.content)
             timing["response_json_decode_ms"] = (perf_counter() - decode_started) * 1000
+            if isinstance(body, dict) and isinstance(body.get("_metrics"), dict):
+                # Per-request engine metrics (prefill/decode split, KV length);
+                # older servers omit them.
+                timing["server_metrics"] = body["_metrics"]
             self.last_request_timing = dict(timing)
         except requests.HTTPError as exc:
             status = exc.response.status_code

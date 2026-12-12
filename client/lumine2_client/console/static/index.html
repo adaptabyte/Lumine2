@@ -1,0 +1,203 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#f2f2f7" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#000000" media="(prefers-color-scheme: dark)">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="apple-mobile-web-app-title" content="Lumine">
+<meta name="format-detection" content="telephone=no">
+<title>Lumine</title>
+<link rel="manifest" href="/static/manifest.webmanifest">
+<link rel="icon" href="/static/icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="/static/icon-180.png">
+<link rel="stylesheet" href="/static/app.css">
+<script src="/static/app.js" defer></script>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <symbol id="i-gear" viewBox="0 0 24 24"><path fill="currentColor" d="M13.6 2.5c.4 0 .7.3.8.6l.4 2.1c.5.2 1 .5 1.4.8l2-.7c.4-.1.8 0 1 .3l1.6 2.8c.2.3.1.7-.2 1l-1.6 1.4c.1.5.1 1.1 0 1.6l1.6 1.4c.3.3.4.7.2 1l-1.6 2.8c-.2.3-.6.5-1 .3l-2-.7c-.4.3-.9.6-1.4.8l-.4 2.1c-.1.4-.4.6-.8.6h-3.2c-.4 0-.7-.3-.8-.6l-.4-2.1c-.5-.2-1-.5-1.4-.8l-2 .7c-.4.1-.8 0-1-.3L1.9 15c-.2-.3-.1-.7.2-1l1.6-1.4a5 5 0 0 1 0-1.6L2.1 9.6c-.3-.3-.4-.7-.2-1l1.6-2.8c.2-.3.6-.5 1-.3l2 .7c.4-.3.9-.6 1.4-.8l.4-2.1c.1-.4.4-.6.8-.6h3.2zM12 8.6a3.4 3.4 0 1 0 0 6.8 3.4 3.4 0 0 0 0-6.8z"/></symbol>
+  <symbol id="i-spark" viewBox="0 0 24 24"><path fill="currentColor" d="M12 1.5c.4 0 .7.3.8.7.8 4.6 3.4 7.2 8 8 .4.1.7.4.7.8s-.3.7-.7.8c-4.6.8-7.2 3.4-8 8-.1.4-.4.7-.8.7s-.7-.3-.8-.7c-.8-4.6-3.4-7.2-8-8-.4-.1-.7-.4-.7-.8s.3-.7.7-.8c4.6-.8 7.2-3.4 8-8 .1-.4.4-.7.8-.7z"/></symbol>
+  <symbol id="i-pause" viewBox="0 0 24 24"><rect x="5" y="3.5" width="4.6" height="17" rx="1.4" fill="currentColor"/><rect x="14.4" y="3.5" width="4.6" height="17" rx="1.4" fill="currentColor"/></symbol>
+  <symbol id="i-play" viewBox="0 0 24 24"><path fill="currentColor" d="M7 4.2v15.6c0 .9 1 1.4 1.7.9l11.4-7.8c.6-.4.6-1.4 0-1.8L8.7 3.3C8 2.8 7 3.3 7 4.2z"/></symbol>
+  <symbol id="i-check" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" d="M5 12.5l4.5 4.5L19 7.5"/></symbol>
+  <symbol id="i-checkcircle" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10" fill="currentColor"/><path fill="none" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" d="M7.5 12.4l3 3 6-6.4"/></symbol>
+  <symbol id="i-warn" viewBox="0 0 24 24"><path fill="currentColor" d="M10.3 3.4a2 2 0 0 1 3.4 0l8.4 14.6a2 2 0 0 1-1.7 3H3.6a2 2 0 0 1-1.7-3zM12 8.2c-.7 0-1.2.6-1.1 1.2l.4 4.8c0 .4.3.7.7.7s.7-.3.7-.7l.4-4.8c.1-.6-.4-1.2-1.1-1.2zm0 8.1a1.2 1.2 0 1 0 0 2.4 1.2 1.2 0 0 0 0-2.4z"/></symbol>
+  <symbol id="i-xcircle" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10" fill="currentColor"/><path stroke="#fff" stroke-width="2.2" stroke-linecap="round" d="M8.5 8.5l7 7m0-7l-7 7"/></symbol>
+  <symbol id="i-skip" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="2"/><path stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M7 17L17 7"/></symbol>
+  <symbol id="i-chev" viewBox="0 0 8 14"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M1.5 1.5L6.5 7l-5 5.5"/></symbol>
+  <symbol id="i-arrow" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" d="M5 12h13m-5-5.5L18.5 12 13 17.5"/></symbol>
+  <symbol id="i-game" viewBox="0 0 24 24"><path fill="currentColor" d="M7.5 6h9a5.5 5.5 0 0 1 5.4 6.6l-.9 4.4a2.6 2.6 0 0 1-4.5 1.2L14.8 16H9.2l-1.7 2.2A2.6 2.6 0 0 1 3 17l-.9-4.4A5.5 5.5 0 0 1 7.5 6zm0 3.2c-.4 0-.8.4-.8.8v1h-1c-.4 0-.8.4-.8.8s.4.8.8.8h1v1c0 .4.4.8.8.8s.8-.4.8-.8v-1h1c.4 0 .8-.4.8-.8s-.4-.8-.8-.8h-1v-1c0-.4-.4-.8-.8-.8zm8.8 1a1 1 0 1 0 0 2 1 1 0 0 0 0-2zm2 2.4a1 1 0 1 0 0 2 1 1 0 0 0 0-2z"/></symbol>
+  <symbol id="i-bubble" viewBox="0 0 24 24"><path fill="currentColor" d="M12 3c5 0 9 3.4 9 7.7s-4 7.7-9 7.7c-.9 0-1.8-.1-2.6-.3L5 20.4c-.5.3-1.1-.2-.9-.8l1-3.2C3.8 15 3 13 3 10.7 3 6.4 7 3 12 3z"/></symbol>
+  <symbol id="i-list" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M9 6h11M9 12h11M9 18h11"/><circle cx="4.5" cy="6" r="1.4" fill="currentColor"/><circle cx="4.5" cy="12" r="1.4" fill="currentColor"/><circle cx="4.5" cy="18" r="1.4" fill="currentColor"/></symbol>
+</svg>
+
+<header class="navbar" id="navbar">
+  <div class="navbar-inner">
+    <span class="navbar-title"><span id="navTitle">Lumine</span><span class="status-icon" id="navStatus" aria-hidden="true"></span></span>
+    <div class="navbar-right">
+      <button class="nav-icon" id="settingsBtn" aria-label="Settings"><svg><use href="#i-gear"/></svg></button>
+    </div>
+  </div>
+</header>
+<div class="banner" id="banner" role="status" hidden><span class="spinner"></span><span>Reconnecting to the console…</span></div>
+
+<main class="page">
+  <div class="title-row">
+    <h1 class="large-title" id="largeTitle">Lumine</h1>
+    <div class="status-pill" id="statusPill" role="status" aria-live="polite">
+      <span class="status-icon" id="statusIcon"><span class="spinner"></span></span><span id="statusText">Connecting</span>
+    </div>
+  </div>
+  <p class="title-sub" id="titleSub">&nbsp;</p>
+
+  <div class="columns">
+    <div class="col col-main">
+      <section class="card viewport-card" aria-label="Live view">
+        <div class="viewport" id="viewport">
+          <img id="liveFrame" alt="The latest frame the model saw" hidden>
+          <div class="vp-empty" id="vpEmpty">
+            <div class="vp-empty-icon"><svg><use href="#i-game"/></svg></div>
+            <div class="vp-empty-title" id="vpEmptyTitle">Not running</div>
+            <div class="vp-empty-sub" id="vpEmptySub">Open the game on your PC, then press Start.</div>
+          </div>
+          <div class="vp-top" id="vpTop" hidden>
+            <div class="chip-group"><span class="glass glass-chip tabular" id="chipStep">Step —</span></div>
+            <div class="chip-group">
+              <span class="glass glass-chip think" id="chipThink" hidden><svg><use href="#i-spark"/></svg>Thinking</span>
+              <span class="glass glass-chip tabular" id="chipLat">— ms</span>
+            </div>
+          </div>
+          <div class="vp-hud" id="vpHud" hidden>
+            <div class="keys" id="hudKeys" aria-label="Keys held"></div>
+            <div class="stick glass" id="hudStick" aria-label="Mouse movement"><div class="stick-dot" id="stickDot"></div><span class="wheel-tag glass" id="wheelTag" hidden></span></div>
+          </div>
+          <div class="vp-paused" id="vpPaused" hidden>
+            <div class="paused-glyph glass"><svg><use href="#i-pause"/></svg></div>
+            <div class="paused-title">Paused</div>
+            <div class="paused-sub" id="pausedSub">Inputs released · memory kept</div>
+          </div>
+        </div>
+      </section>
+
+      <section class="transport" aria-label="Controls">
+        <button class="round neutral" id="leftBtn">Task</button>
+        <div class="clock" aria-live="off">
+          <div class="clock-time" id="clock">0:00</div>
+          <div class="clock-sub" id="clockSub">Ready</div>
+        </div>
+        <button class="round go" id="rightBtn">Start</button>
+      </section>
+
+      <section aria-labelledby="taskHeader">
+        <div class="group-header" id="taskHeader">Task</div>
+        <div class="list">
+          <div class="task-text" id="taskText">&nbsp;</div>
+          <button class="row link tap" id="taskBtn"><span class="row-label">Change Task…</span></button>
+        </div>
+      </section>
+    </div>
+
+    <div class="col col-side">
+      <div class="segmented" role="tablist" id="tabs" aria-label="Views">
+        <span class="seg-thumb" aria-hidden="true"></span>
+        <button role="tab" id="tab-thoughts" aria-controls="panel-thoughts" aria-selected="true" data-tab="thoughts">Thoughts</button>
+        <button role="tab" id="tab-steps" aria-controls="panel-steps" aria-selected="false" data-tab="steps">Steps</button>
+        <button role="tab" id="tab-stats" aria-controls="panel-stats" aria-selected="false" data-tab="stats">Performance</button>
+        <button role="tab" id="tab-log" aria-controls="panel-log" aria-selected="false" data-tab="log">Log</button>
+      </div>
+      <div class="tab-scroll" id="tabScroll">
+        <section class="tab-panel" id="panel-thoughts" role="tabpanel" aria-labelledby="tab-thoughts">
+          <div class="thoughts" id="thoughts"></div>
+        </section>
+        <section class="tab-panel" id="panel-steps" role="tabpanel" aria-labelledby="tab-steps" hidden>
+          <div class="list steps-list" id="steps"></div>
+        </section>
+        <section class="tab-panel" id="panel-stats" role="tabpanel" aria-labelledby="tab-stats" hidden>
+          <div id="stats"></div>
+        </section>
+        <section class="tab-panel" id="panel-log" role="tabpanel" aria-labelledby="tab-log" hidden>
+          <div class="toolbar"><span class="group-header" style="padding:0 12px">Console output</span><button class="text-btn" id="copyLog">Copy</button></div>
+          <div class="log" id="log" tabindex="0" aria-label="Console output"></div>
+        </section>
+      </div>
+    </div>
+  </div>
+</main>
+
+<div class="scrim" id="scrim" hidden></div>
+
+<div class="sheet" id="taskSheet" role="dialog" aria-modal="true" aria-labelledby="taskSheetTitle" hidden>
+  <div class="grabber"></div>
+  <div class="sheet-head">
+    <button class="bar-btn left" data-close>Cancel</button>
+    <h2 id="taskSheetTitle">Task</h2>
+    <button class="bar-btn strong right" id="taskGo">Start</button>
+  </div>
+  <div class="sheet-body">
+    <section>
+      <div class="list"><textarea class="field" id="taskInput" rows="3" maxlength="600" placeholder="Tell Lumine2 what to do" aria-label="Task instruction"></textarea></div>
+      <div class="group-footer" id="taskNote">Lumine2 plays toward this goal on its own. Keep it short, like a quest objective.</div>
+    </section>
+    <section>
+      <div class="group-header">Suggestions</div>
+      <div class="list" id="suggestions"></div>
+    </section>
+  </div>
+</div>
+
+<div class="sheet" id="settingsSheet" role="dialog" aria-modal="true" aria-labelledby="settingsTitle" hidden>
+  <div class="grabber"></div>
+  <div class="sheet-head">
+    <span class="left"></span>
+    <h2 id="settingsTitle">Settings</h2>
+    <button class="bar-btn strong right" data-close>Done</button>
+  </div>
+  <div class="sheet-body">
+    <section>
+      <div class="group-header">Model server</div>
+      <div class="list">
+        <div class="input-row"><input class="field" id="serverInput" type="url" inputmode="url" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="https://server:8000/v1/chat/completions" aria-label="Model server URL"></div>
+        <div class="row"><span class="row-label health" id="healthRow"><span class="spinner"></span>Checking…</span><button class="text-btn" id="testBtn">Test</button></div>
+      </div>
+      <div class="group-footer" id="serverNote">Leave empty to use MODEL_API_URL from .env.</div>
+    </section>
+    <section>
+      <div class="group-header">Game</div>
+      <div class="list" id="gameList"></div>
+    </section>
+    <section>
+      <div class="group-header">Frame size</div>
+      <div class="segmented small" role="radiogroup" id="sizeSeg" aria-label="Frame size"><span class="seg-thumb" aria-hidden="true"></span></div>
+      <div class="group-footer">What the model sees. Smaller frames are faster; 960×540 keeps most steps under 200 ms.</div>
+    </section>
+    <section>
+      <div class="list">
+        <label class="row"><span class="row-label">Pause when I use the mouse</span>
+          <span class="switch"><input type="checkbox" id="mouseToggle" role="switch"><span class="track"></span><span class="knob"></span></span></label>
+      </div>
+      <div class="group-footer">Moving the mouse on the PC hands control back to you. Lumine2 resumes ¾ s after you stop.</div>
+    </section>
+    <section>
+      <div class="group-footer" id="aboutNote" style="text-align:center"></div>
+    </section>
+  </div>
+</div>
+
+<div class="sheet wide" id="stepSheet" role="dialog" aria-modal="true" aria-labelledby="stepTitle" hidden>
+  <div class="grabber"></div>
+  <div class="sheet-head">
+    <span class="left"></span>
+    <h2 id="stepTitle">Step</h2>
+    <button class="bar-btn strong right" data-close>Done</button>
+  </div>
+  <div class="sheet-body" id="stepBody"></div>
+</div>
+
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+</body>
+</html>
