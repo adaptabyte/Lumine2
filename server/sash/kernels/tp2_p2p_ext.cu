@@ -14,6 +14,8 @@
  *   8. tp2_p2p_sync_consensus            (52-byte Rank 0 -> Rank 1 verify consensus packet)
  */
 #include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAException.h>
+#include <algorithm>
 #include <cuda.h>
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
@@ -1576,6 +1578,496 @@ void launch_p2p_sync_consensus(
   }
 }
 
+// -----------------------------------------------------------------------------
+// DMA-staged scaled AllReduce + residual add + Gemma RMSNorm + FP8 for the
+// host-SHM transport (GPU pairs without NVLink/PCIe P2P).
+//
+// On PCIe hosts, kernel stores into mapped host memory run at ~5 GB/s, while the
+// copy engine moves the same bytes at ~14 GB/s and kernel loads from host memory
+// reach ~13 GB/s. So each rank stages its BF16 partial in device memory, a side
+// stream pushes it into the peer's receive slot with cudaMemcpyAsync in row
+// chunks, and an 8-byte copy publishes one sequence flag per chunk (ordered after
+// that chunk in the stream). The reduce kernel consumes chunks as they land.
+// Arithmetic is identical to tp2_p2p_scaled_allreduce_add_rms_norm_fp8_chunk_kernel.
+// Uses its own receive slots/flags (TP2 DMA region), so it never shares sequence
+// state with the per-row protocol of the other bulk-channel kernels.
+// -----------------------------------------------------------------------------
+__global__ void tp2_dma_stage_scaled_bf16_kernel(
+    const float* __restrict__ raw_f32,          // [M, D]
+    const float* __restrict__ scale_a,          // [M]
+    const float* __restrict__ scale_b,          // [D]
+    __nv_bfloat16* __restrict__ stage,          // [M, D] device staging
+    uint64_t* __restrict__ seq_out,             // [n_seq] device copy of seq for flag DMA
+    int n_seq,
+    uint64_t seq,
+    int D) {
+  const int r = blockIdx.x;
+  const int tid = threadIdx.x;
+  if (r == 0 && tid < n_seq) seq_out[tid] = seq;
+  const int col0 = tid << 3;
+  if (col0 >= D) return;
+  const int64_t row_base = static_cast<int64_t>(r) * D;
+  const float sa_val = scale_a[r];
+  const float4 r0 = *reinterpret_cast<const float4*>(raw_f32 + row_base + col0);
+  const float4 r1 = *reinterpret_cast<const float4*>(raw_f32 + row_base + col0 + 4);
+  const float4 sb0 = *reinterpret_cast<const float4*>(scale_b + col0);
+  const float4 sb1 = *reinterpret_cast<const float4*>(scale_b + col0 + 4);
+  __nv_bfloat16 loc_bf[8];
+  loc_bf[0] = __float2bfloat16(r0.x * sa_val * sb0.x);
+  loc_bf[1] = __float2bfloat16(r0.y * sa_val * sb0.y);
+  loc_bf[2] = __float2bfloat16(r0.z * sa_val * sb0.z);
+  loc_bf[3] = __float2bfloat16(r0.w * sa_val * sb0.w);
+  loc_bf[4] = __float2bfloat16(r1.x * sa_val * sb1.x);
+  loc_bf[5] = __float2bfloat16(r1.y * sa_val * sb1.y);
+  loc_bf[6] = __float2bfloat16(r1.z * sa_val * sb1.z);
+  loc_bf[7] = __float2bfloat16(r1.w * sa_val * sb1.w);
+  *reinterpret_cast<uint4*>(stage + row_base + col0) = *reinterpret_cast<const uint4*>(loc_bf);
+}
+
+__global__ void tp2_dma_reduce_add_rms_norm_fp8_kernel(
+    const __nv_bfloat16* __restrict__ stage,    // [M, D] local partial (device)
+    __nv_bfloat16* __restrict__ x_io,           // [M, D] residual (updated in-place)
+    const __nv_bfloat16* __restrict__ norm_w,   // [D]
+    uint8_t* __restrict__ out_fp8,              // [M, D]
+    float* __restrict__ out_scale,              // [M]
+    const __nv_bfloat16* __restrict__ recv,     // [M, D] peer partial (device copy, or host-mapped slot)
+    int row_offset,
+    int D,
+    float eps,
+    int recv_is_host) {
+  // Launched per chunk after a stream-level wait on that chunk's flag
+  // (cuStreamWaitValue64), so no thread polls host memory: hundreds of
+  // concurrent host-memory pollers throttle copy-engine traffic to ~0.2 GB/s.
+  const int r = row_offset + blockIdx.x;
+  const int tid = threadIdx.x;
+  const int warp_id = tid >> 5;
+  const int lane_id = tid & 31;
+
+  __shared__ float s_warp[16];
+
+  const int col0 = tid << 3;
+  const bool valid = (col0 < D);
+  const int64_t row_base = static_cast<int64_t>(r) * D;
+
+  float xf[8];
+  float local_sq = 0.0f;
+  if (valid) {
+    uint4 loc_raw = *reinterpret_cast<const uint4*>(stage + row_base + col0);
+    const __nv_bfloat16* loc_bf = reinterpret_cast<const __nv_bfloat16*>(&loc_raw);
+    uint4 peer_raw = recv_is_host
+        ? ld_relaxed_sys_u4(reinterpret_cast<const uint4*>(recv + row_base + col0))
+        : *reinterpret_cast<const uint4*>(recv + row_base + col0);
+    const __nv_bfloat16* peer_bf = reinterpret_cast<const __nv_bfloat16*>(&peer_raw);
+    uint4 x_raw = *reinterpret_cast<const uint4*>(x_io + row_base + col0);
+    const __nv_bfloat16* x_bf = reinterpret_cast<const __nv_bfloat16*>(&x_raw);
+    __nv_bfloat16 x_new_bf[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      __nv_bfloat16 sum_bf = __float2bfloat16(__bfloat162float(loc_bf[j]) + __bfloat162float(peer_bf[j]));
+      float xv = __bfloat162float(x_bf[j]) + __bfloat162float(sum_bf);
+      x_new_bf[j] = __float2bfloat16(xv);
+      float xq = __bfloat162float(x_new_bf[j]);
+      xf[j] = xq;
+      local_sq += xq * xq;
+    }
+    *reinterpret_cast<uint4*>(x_io + row_base + col0) = *reinterpret_cast<const uint4*>(x_new_bf);
+  }
+
+  local_sq = warp_reduce_sum(local_sq);
+  if (lane_id == 0) s_warp[warp_id] = local_sq;
+  __syncthreads();
+  if (warp_id == 0) {
+    float s = (lane_id < 16) ? s_warp[lane_id] : 0.0f;
+    s = warp_reduce_sum(s);
+    if (lane_id == 0) {
+      s_warp[0] = rsqrtf(s / static_cast<float>(D) + eps);
+    }
+  }
+  __syncthreads();
+  const float rms_inv = s_warp[0];
+
+  float y[8];
+  float local_amax = 0.0f;
+  if (valid) {
+    uint4 nw_raw = *reinterpret_cast<const uint4*>(norm_w + col0);
+    const __nv_bfloat16* nw_bf = reinterpret_cast<const __nv_bfloat16*>(&nw_raw);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      __nv_bfloat16 xn = __float2bfloat16(xf[j] * rms_inv);
+      __nv_bfloat16 gw = __float2bfloat16(1.0f + __bfloat162float(nw_bf[j]));
+      float yv = __bfloat162float(__hmul(xn, gw));
+      y[j] = yv;
+      local_amax = fmaxf(local_amax, fabsf(yv));
+    }
+  }
+
+  local_amax = warp_reduce_max(local_amax);
+  __syncthreads();
+  if (lane_id == 0) s_warp[warp_id] = local_amax;
+  __syncthreads();
+  if (warp_id == 0) {
+    float am = (lane_id < 16) ? s_warp[lane_id] : 0.0f;
+    am = warp_reduce_max(am);
+    if (lane_id == 0) {
+      float sc = fmaxf(am / 448.0f, 1e-12f);
+      s_warp[0] = sc;
+      out_scale[r] = sc;
+    }
+  }
+  __syncthreads();
+  const float inv_scale = 1.0f / s_warp[0];
+  if (valid) {
+    uint8_t q[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      q[j] = f32_to_e4m3_sat(y[j] * inv_scale);
+    }
+    *reinterpret_cast<uint2*>(out_fp8 + row_base + col0) = *reinterpret_cast<const uint2*>(q);
+  }
+}
+
+typedef CUresult (*tp2_wait_value64_fn)(CUstream, CUdeviceptr, cuuint64_t, unsigned int);
+static tp2_wait_value64_fn g_tp2_wait_value64 = nullptr;
+static cudaStream_t g_tp2_dma_stream = nullptr;
+static cudaEvent_t g_tp2_dma_staged = nullptr;
+static cudaEvent_t g_tp2_dma_done = nullptr;
+static cudaStream_t g_tp2_h2d_stream = nullptr;
+static constexpr int kTp2DmaMaxEv = 64;
+static cudaEvent_t g_tp2_h2d_ev[kTp2DmaMaxEv] = {};
+
+static cudaEvent_t g_tp2_recv_free = nullptr;
+
+static void tp2_dma_init_once() {
+  if (g_tp2_dma_stream == nullptr) {
+    int lo = 0, hi = 0;
+    C10_CUDA_CHECK(cudaDeviceGetStreamPriorityRange(&lo, &hi));
+    C10_CUDA_CHECK(cudaStreamCreateWithPriority(&g_tp2_dma_stream, cudaStreamNonBlocking, hi));
+    C10_CUDA_CHECK(cudaEventCreateWithFlags(&g_tp2_dma_staged, cudaEventDisableTiming));
+    C10_CUDA_CHECK(cudaEventCreateWithFlags(&g_tp2_dma_done, cudaEventDisableTiming));
+    C10_CUDA_CHECK(cudaEventCreateWithFlags(&g_tp2_recv_free, cudaEventDisableTiming));
+    C10_CUDA_CHECK(cudaStreamCreateWithPriority(&g_tp2_h2d_stream, cudaStreamNonBlocking, hi));
+    for (int k = 0; k < kTp2DmaMaxEv; ++k) {
+      C10_CUDA_CHECK(cudaEventCreateWithFlags(&g_tp2_h2d_ev[k], cudaEventDisableTiming));
+    }
+    cudaDriverEntryPointQueryResult q = cudaDriverEntryPointSymbolNotFound;
+    C10_CUDA_CHECK(cudaGetDriverEntryPointByVersion(
+        "cuStreamWaitValue64", reinterpret_cast<void**>(&g_tp2_wait_value64), 12000, cudaEnableDefault, &q));
+    TORCH_CHECK(q == cudaDriverEntryPointSuccess && g_tp2_wait_value64 != nullptr,
+                "cuStreamWaitValue64 entry point unavailable");
+  }
+}
+
+void launch_dma_scaled_allreduce_add_rms_norm_fp8(
+    torch::Tensor raw_f32,
+    torch::Tensor scale_a,
+    torch::Tensor scale_b,
+    torch::Tensor x_io,
+    torch::Tensor norm_w,
+    torch::Tensor out_fp8,
+    torch::Tensor out_scale,
+    torch::Tensor stage,
+    torch::Tensor seq_dev,
+    int64_t peer_recv_ptr,
+    int64_t local_recv_ptr,
+    int64_t peer_flags_ptr,
+    int64_t local_flags_ptr,
+    int64_t seq,
+    int64_t chunk_rows,
+    double eps,
+    torch::Tensor recv_dev) {
+  TORCH_CHECK(raw_f32.is_contiguous() && raw_f32.dtype() == torch::kFloat32);
+  TORCH_CHECK(x_io.is_contiguous() && x_io.dtype() == torch::kBFloat16);
+  TORCH_CHECK(stage.is_contiguous() && stage.dtype() == torch::kBFloat16);
+  TORCH_CHECK(seq_dev.is_contiguous() && seq_dev.dtype() == torch::kInt64);
+  const int D = static_cast<int>(x_io.size(-1));
+  const int M = static_cast<int>(x_io.numel() / D);
+  TORCH_CHECK((D & 7) == 0 && D <= 4096, "D must be multiple of 8 and <= 4096");
+  TORCH_CHECK(static_cast<int64_t>(M) * D <= stage.numel(), "staging buffer too small");
+  TORCH_CHECK(chunk_rows > 0, "chunk_rows must be positive");
+  const int n_chunks = static_cast<int>((M + chunk_rows - 1) / chunk_rows);
+  TORCH_CHECK(n_chunks <= seq_dev.numel() && n_chunks <= kTp2DmaMaxEv, "too many DMA chunks");
+  const bool use_h2d = recv_dev.numel() > 0;
+  if (use_h2d) {
+    TORCH_CHECK(recv_dev.is_contiguous() && recv_dev.dtype() == torch::kBFloat16);
+    TORCH_CHECK(static_cast<int64_t>(M) * D <= recv_dev.numel(), "device receive buffer too small");
+  }
+  if (M == 0) return;
+
+  cudaStream_t s = at::cuda::getCurrentCUDAStream();
+  tp2_dma_init_once();
+  auto* stage_p = reinterpret_cast<__nv_bfloat16*>(stage.data_ptr());
+  auto* seq_p = reinterpret_cast<uint64_t*>(seq_dev.data_ptr());
+
+  tp2_dma_stage_scaled_bf16_kernel<<<M, 512, 0, s>>>(
+      raw_f32.data_ptr<float>(), scale_a.data_ptr<float>(), scale_b.data_ptr<float>(),
+      stage_p, seq_p, n_chunks, static_cast<uint64_t>(seq), D);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  C10_CUDA_CHECK(cudaEventRecord(g_tp2_dma_staged, s));
+  C10_CUDA_CHECK(cudaStreamWaitEvent(g_tp2_dma_stream, g_tp2_dma_staged, 0));
+
+  const size_t row_bytes = static_cast<size_t>(D) * sizeof(__nv_bfloat16);
+  for (int k = 0; k < n_chunks; ++k) {
+    const int r0 = static_cast<int>(k * chunk_rows);
+    const int rows = std::min(static_cast<int>(chunk_rows), M - r0);
+    C10_CUDA_CHECK(cudaMemcpyAsync(
+        reinterpret_cast<char*>(peer_recv_ptr) + static_cast<size_t>(r0) * row_bytes,
+        stage_p + static_cast<int64_t>(r0) * D,
+        static_cast<size_t>(rows) * row_bytes, cudaMemcpyDefault, g_tp2_dma_stream));
+    C10_CUDA_CHECK(cudaMemcpyAsync(
+        reinterpret_cast<uint64_t*>(peer_flags_ptr) + k, seq_p + k,
+        sizeof(uint64_t), cudaMemcpyDefault, g_tp2_dma_stream));
+  }
+  C10_CUDA_CHECK(cudaEventRecord(g_tp2_dma_done, g_tp2_dma_stream));
+
+  // Receive side. With recv_dev, the second copy engine pulls each chunk from
+  // this rank's host slot into device memory as soon as its flag lands (a
+  // stream-level wait, no SM polling), and the reduce reads device memory.
+  // Pulling with SM loads instead runs ~11 GB/s and slows the outgoing copy.
+  // recv_dev reuse is safe: the H2D stream starts after `staged`, which the
+  // compute stream records after the previous call's reduce kernels.
+  auto* recv_dev_p = use_h2d ? reinterpret_cast<__nv_bfloat16*>(recv_dev.data_ptr()) : nullptr;
+  if (use_h2d) {
+    C10_CUDA_CHECK(cudaStreamWaitEvent(g_tp2_h2d_stream, g_tp2_dma_staged, 0));
+    for (int k = 0; k < n_chunks; ++k) {
+      const int r0 = static_cast<int>(k * chunk_rows);
+      const int rows = std::min(static_cast<int>(chunk_rows), M - r0);
+      const CUresult wr = g_tp2_wait_value64(
+          reinterpret_cast<CUstream>(g_tp2_h2d_stream),
+          static_cast<CUdeviceptr>(local_flags_ptr + static_cast<int64_t>(k) * sizeof(uint64_t)),
+          static_cast<cuuint64_t>(seq), CU_STREAM_WAIT_VALUE_GEQ);
+      TORCH_CHECK(wr == CUDA_SUCCESS, "cuStreamWaitValue64 failed: ", static_cast<int>(wr));
+      C10_CUDA_CHECK(cudaMemcpyAsync(
+          recv_dev_p + static_cast<int64_t>(r0) * D,
+          reinterpret_cast<const char*>(local_recv_ptr) + static_cast<size_t>(r0) * row_bytes,
+          static_cast<size_t>(rows) * row_bytes, cudaMemcpyDefault, g_tp2_h2d_stream));
+      C10_CUDA_CHECK(cudaEventRecord(g_tp2_h2d_ev[k], g_tp2_h2d_stream));
+    }
+  }
+  for (int k = 0; k < n_chunks; ++k) {
+    const int r0 = static_cast<int>(k * chunk_rows);
+    const int rows = std::min(static_cast<int>(chunk_rows), M - r0);
+    if (use_h2d) {
+      C10_CUDA_CHECK(cudaStreamWaitEvent(s, g_tp2_h2d_ev[k], 0));
+    } else {
+      const CUresult wr = g_tp2_wait_value64(
+          reinterpret_cast<CUstream>(s),
+          static_cast<CUdeviceptr>(local_flags_ptr + static_cast<int64_t>(k) * sizeof(uint64_t)),
+          static_cast<cuuint64_t>(seq), CU_STREAM_WAIT_VALUE_GEQ);
+      TORCH_CHECK(wr == CUDA_SUCCESS, "cuStreamWaitValue64 failed: ", static_cast<int>(wr));
+    }
+    tp2_dma_reduce_add_rms_norm_fp8_kernel<<<rows, 512, 0, s>>>(
+        stage_p,
+        reinterpret_cast<__nv_bfloat16*>(x_io.data_ptr()),
+        reinterpret_cast<const __nv_bfloat16*>(norm_w.data_ptr()),
+        reinterpret_cast<uint8_t*>(out_fp8.data_ptr()),
+        out_scale.data_ptr<float>(),
+        use_h2d ? recv_dev_p : reinterpret_cast<const __nv_bfloat16*>(local_recv_ptr),
+        r0, D, static_cast<float>(eps), use_h2d ? 0 : 1);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+  }
+  // Later work on the compute stream (next staging write, slot reuse) waits for our DMA.
+  C10_CUDA_CHECK(cudaStreamWaitEvent(s, g_tp2_dma_done, 0));
+}
+
+// ---- Overlapped variant: the caller computes the row-parallel GEMM in row chunks
+// and pushes each chunk as soon as it exists, so the copy engines move chunk k
+// while the SMs compute chunk k+1. Call order on one stream:
+//   dma_recv_start -> dma_push_chunk(k = 0..n-1) -> dma_reduce_finish.
+// Same flags/slots/arithmetic as launch_dma_scaled_allreduce_add_rms_norm_fp8.
+void launch_dma_recv_start() {
+  // Only marks where recv_dev becomes free (after the previous call's reduce
+  // kernels on this stream). The H2D chain itself is enqueued by
+  // dma_reduce_finish, after this rank's pushes: if the H2D stream shares a
+  // hardware queue with the D2H or compute stream, a flag wait enqueued ahead
+  // of our own pushes would block them and deadlock both ranks.
+  tp2_dma_init_once();
+  cudaStream_t s = at::cuda::getCurrentCUDAStream();
+  C10_CUDA_CHECK(cudaEventRecord(g_tp2_recv_free, s));
+}
+
+void launch_dma_push_chunk(
+    torch::Tensor raw_rows,      // [rows, D] fp32 GEMM output for rows r0..r0+rows
+    torch::Tensor scale_a,       // [M] (full)
+    torch::Tensor scale_b,       // [D]
+    torch::Tensor stage,
+    torch::Tensor seq_dev,
+    int64_t peer_recv_ptr,
+    int64_t peer_flags_ptr,
+    int64_t seq,
+    int64_t k,
+    int64_t r0) {
+  TORCH_CHECK(raw_rows.is_contiguous() && raw_rows.dtype() == torch::kFloat32);
+  TORCH_CHECK(scale_a.is_contiguous() && scale_b.is_contiguous());
+  const int D = static_cast<int>(raw_rows.size(-1));
+  const int rows = static_cast<int>(raw_rows.numel() / D);
+  TORCH_CHECK((D & 7) == 0 && D <= 4096);
+  TORCH_CHECK((r0 + rows) * static_cast<int64_t>(D) <= stage.numel(), "staging buffer too small");
+  TORCH_CHECK(k >= 0 && k < seq_dev.numel() && k < kTp2DmaMaxEv);
+  if (rows == 0) return;
+  tp2_dma_init_once();
+  cudaStream_t s = at::cuda::getCurrentCUDAStream();
+  auto* stage_p = reinterpret_cast<__nv_bfloat16*>(stage.data_ptr()) + r0 * D;
+  auto* seq_p = reinterpret_cast<uint64_t*>(seq_dev.data_ptr()) + k;
+  tp2_dma_stage_scaled_bf16_kernel<<<rows, 512, 0, s>>>(
+      raw_rows.data_ptr<float>(), scale_a.data_ptr<float>() + r0, scale_b.data_ptr<float>(),
+      stage_p, seq_p, 1, static_cast<uint64_t>(seq), D);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  C10_CUDA_CHECK(cudaEventRecord(g_tp2_dma_staged, s));
+  C10_CUDA_CHECK(cudaStreamWaitEvent(g_tp2_dma_stream, g_tp2_dma_staged, 0));
+  const size_t row_bytes = static_cast<size_t>(D) * sizeof(__nv_bfloat16);
+  C10_CUDA_CHECK(cudaMemcpyAsync(
+      reinterpret_cast<char*>(peer_recv_ptr) + static_cast<size_t>(r0) * row_bytes,
+      stage_p, static_cast<size_t>(rows) * row_bytes, cudaMemcpyDefault, g_tp2_dma_stream));
+  C10_CUDA_CHECK(cudaMemcpyAsync(
+      reinterpret_cast<uint64_t*>(peer_flags_ptr) + k, seq_p,
+      sizeof(uint64_t), cudaMemcpyDefault, g_tp2_dma_stream));
+  C10_CUDA_CHECK(cudaEventRecord(g_tp2_dma_done, g_tp2_dma_stream));
+}
+
+void launch_dma_reduce_finish(
+    torch::Tensor x_io,
+    torch::Tensor norm_w,
+    torch::Tensor out_fp8,
+    torch::Tensor out_scale,
+    torch::Tensor stage,
+    torch::Tensor recv_dev,
+    int64_t local_recv_ptr,
+    int64_t local_flags_ptr,
+    int64_t seq,
+    int64_t chunk_rows,
+    double eps) {
+  const int D = static_cast<int>(x_io.size(-1));
+  const int M = static_cast<int>(x_io.numel() / D);
+  TORCH_CHECK(chunk_rows > 0);
+  const int n_chunks = static_cast<int>((M + chunk_rows - 1) / chunk_rows);
+  TORCH_CHECK(n_chunks <= kTp2DmaMaxEv);
+  if (M == 0) return;
+  tp2_dma_init_once();
+  cudaStream_t s = at::cuda::getCurrentCUDAStream();
+  if (recv_dev.numel() == 0) {
+    // The receive slot is already in this GPU's memory (p2p transport: the peer's
+    // copy engine wrote it directly), so wait on each chunk's flag and reduce.
+    for (int k = 0; k < n_chunks; ++k) {
+      const int r0 = static_cast<int>(k * chunk_rows);
+      const int rows = std::min(static_cast<int>(chunk_rows), M - r0);
+      const CUresult wr = g_tp2_wait_value64(
+          reinterpret_cast<CUstream>(s),
+          static_cast<CUdeviceptr>(local_flags_ptr + static_cast<int64_t>(k) * sizeof(uint64_t)),
+          static_cast<cuuint64_t>(seq), CU_STREAM_WAIT_VALUE_GEQ);
+      TORCH_CHECK(wr == CUDA_SUCCESS, "cuStreamWaitValue64 failed: ", static_cast<int>(wr));
+      tp2_dma_reduce_add_rms_norm_fp8_kernel<<<rows, 512, 0, s>>>(
+          reinterpret_cast<const __nv_bfloat16*>(stage.data_ptr()),
+          reinterpret_cast<__nv_bfloat16*>(x_io.data_ptr()),
+          reinterpret_cast<const __nv_bfloat16*>(norm_w.data_ptr()),
+          reinterpret_cast<uint8_t*>(out_fp8.data_ptr()),
+          out_scale.data_ptr<float>(),
+          reinterpret_cast<const __nv_bfloat16*>(local_recv_ptr),
+          r0, D, static_cast<float>(eps), 1);
+      C10_CUDA_KERNEL_LAUNCH_CHECK();
+    }
+    C10_CUDA_CHECK(cudaStreamWaitEvent(s, g_tp2_dma_done, 0));
+    return;
+  }
+  TORCH_CHECK(recv_dev.is_contiguous() && recv_dev.dtype() == torch::kBFloat16);
+  TORCH_CHECK(static_cast<int64_t>(M) * D <= recv_dev.numel(), "device receive buffer too small");
+  C10_CUDA_CHECK(cudaStreamWaitEvent(g_tp2_h2d_stream, g_tp2_recv_free, 0));
+  auto* recv_dev_p = reinterpret_cast<__nv_bfloat16*>(recv_dev.data_ptr());
+  const size_t row_bytes = static_cast<size_t>(D) * sizeof(__nv_bfloat16);
+  for (int k = 0; k < n_chunks; ++k) {
+    const int64_t r0 = static_cast<int64_t>(k) * chunk_rows;
+    const int64_t rows = std::min<int64_t>(chunk_rows, M - r0);
+    const CUresult wr = g_tp2_wait_value64(
+        reinterpret_cast<CUstream>(g_tp2_h2d_stream),
+        static_cast<CUdeviceptr>(local_flags_ptr + k * static_cast<int64_t>(sizeof(uint64_t))),
+        static_cast<cuuint64_t>(seq), CU_STREAM_WAIT_VALUE_GEQ);
+    TORCH_CHECK(wr == CUDA_SUCCESS, "cuStreamWaitValue64 failed: ", static_cast<int>(wr));
+    C10_CUDA_CHECK(cudaMemcpyAsync(
+        recv_dev_p + r0 * D,
+        reinterpret_cast<const char*>(local_recv_ptr) + static_cast<size_t>(r0) * row_bytes,
+        static_cast<size_t>(rows) * row_bytes, cudaMemcpyDefault, g_tp2_h2d_stream));
+    C10_CUDA_CHECK(cudaEventRecord(g_tp2_h2d_ev[k], g_tp2_h2d_stream));
+  }
+  for (int k = 0; k < n_chunks; ++k) {
+    const int r0 = static_cast<int>(k * chunk_rows);
+    const int rows = std::min(static_cast<int>(chunk_rows), M - r0);
+    C10_CUDA_CHECK(cudaStreamWaitEvent(s, g_tp2_h2d_ev[k], 0));
+    tp2_dma_reduce_add_rms_norm_fp8_kernel<<<rows, 512, 0, s>>>(
+        reinterpret_cast<const __nv_bfloat16*>(stage.data_ptr()),
+        reinterpret_cast<__nv_bfloat16*>(x_io.data_ptr()),
+        reinterpret_cast<const __nv_bfloat16*>(norm_w.data_ptr()),
+        reinterpret_cast<uint8_t*>(out_fp8.data_ptr()),
+        out_scale.data_ptr<float>(),
+        reinterpret_cast<const __nv_bfloat16*>(recv_dev.data_ptr()),
+        r0, D, static_cast<float>(eps), 0);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+  }
+  C10_CUDA_CHECK(cudaStreamWaitEvent(s, g_tp2_dma_done, 0));
+}
+
+
+// ── All-gather of the o_proj / out_proj input (p2p transport) ───────────────
+// Instead of all-reducing the [M, 4096] BF16 partial outputs of the row-parallel
+// o_proj, each rank ships its [M, 2048] FP8 input rows and their row scales (4x
+// fewer bytes) and computes the peer's K-half itself.  The local half runs while
+// the copy engine moves the data.
+static cudaEvent_t g_tp2_ag_ready = nullptr;
+static cudaEvent_t g_tp2_ag_done = nullptr;
+
+__global__ void tp2_write_seq_kernel(uint64_t* dst, uint64_t seq) { *dst = seq; }
+
+static void tp2_ag_init_once() {
+  tp2_dma_init_once();
+  if (g_tp2_ag_ready == nullptr) {
+    C10_CUDA_CHECK(cudaEventCreateWithFlags(&g_tp2_ag_ready, cudaEventDisableTiming));
+    C10_CUDA_CHECK(cudaEventCreateWithFlags(&g_tp2_ag_done, cudaEventDisableTiming));
+  }
+}
+
+void launch_ag_push(
+    torch::Tensor act,           // [M, K] fp8 rows (contiguous), kept alive by the caller until ag_release
+    torch::Tensor act_scale,     // [M] fp32 row scales (contiguous)
+    torch::Tensor seq_src,       // [1] int64 device scratch for the flag value
+    int64_t peer_data_ptr, int64_t peer_scale_ptr, int64_t peer_flag_ptr, int64_t seq) {
+  TORCH_CHECK(act.is_contiguous() && act.element_size() == 1);
+  TORCH_CHECK(act_scale.is_contiguous() && act_scale.dtype() == torch::kFloat32);
+  TORCH_CHECK(seq_src.numel() >= 1 && seq_src.element_size() == 8);
+  tp2_ag_init_once();
+  cudaStream_t s = at::cuda::getCurrentCUDAStream();
+  auto* seq_p = reinterpret_cast<uint64_t*>(seq_src.data_ptr());
+  tp2_write_seq_kernel<<<1, 1, 0, s>>>(seq_p, static_cast<uint64_t>(seq));
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  C10_CUDA_CHECK(cudaEventRecord(g_tp2_ag_ready, s));
+  C10_CUDA_CHECK(cudaStreamWaitEvent(g_tp2_dma_stream, g_tp2_ag_ready, 0));
+  C10_CUDA_CHECK(cudaMemcpyAsync(reinterpret_cast<void*>(peer_data_ptr), act.data_ptr(),
+                                 static_cast<size_t>(act.numel()), cudaMemcpyDefault, g_tp2_dma_stream));
+  C10_CUDA_CHECK(cudaMemcpyAsync(reinterpret_cast<void*>(peer_scale_ptr), act_scale.data_ptr(),
+                                 static_cast<size_t>(act_scale.numel()) * sizeof(float),
+                                 cudaMemcpyDefault, g_tp2_dma_stream));
+  C10_CUDA_CHECK(cudaMemcpyAsync(reinterpret_cast<void*>(peer_flag_ptr), seq_p, sizeof(uint64_t),
+                                 cudaMemcpyDefault, g_tp2_dma_stream));
+  C10_CUDA_CHECK(cudaEventRecord(g_tp2_ag_done, g_tp2_dma_stream));
+}
+
+void launch_ag_wait(int64_t local_flag_ptr, int64_t seq) {
+  tp2_ag_init_once();
+  cudaStream_t s = at::cuda::getCurrentCUDAStream();
+  const CUresult wr = g_tp2_wait_value64(
+      reinterpret_cast<CUstream>(s), static_cast<CUdeviceptr>(local_flag_ptr),
+      static_cast<cuuint64_t>(seq), CU_STREAM_WAIT_VALUE_GEQ);
+  TORCH_CHECK(wr == CUDA_SUCCESS, "cuStreamWaitValue64 failed: ", static_cast<int>(wr));
+}
+
+void launch_ag_release() {
+  // The main stream must not reuse the pushed rows' memory before the copy engine read them.
+  tp2_ag_init_once();
+  C10_CUDA_CHECK(cudaStreamWaitEvent(at::cuda::getCurrentCUDAStream(), g_tp2_ag_done, 0));
+}
+
+torch::Tensor slab_view(int64_t ptr, std::vector<int64_t> sizes, torch::Tensor like) {
+  // Non-owning tensor over slab memory (dtype and device of `like`).
+  return torch::from_blob(reinterpret_cast<void*>(ptr), sizes, like.options());
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("alloc_raw_device", &alloc_raw_device, "Allocate zeroed raw cudaMalloc slab");
   m.def("free_raw_device", &free_raw_device, "Free raw cudaMalloc slab");
@@ -1589,6 +2081,15 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("splitk_p2p_add_rms_norm_bf16", &launch_splitk_p2p_add_rms_norm_bf16);
   m.def("p2p_allreduce_bf16", &launch_p2p_allreduce_bf16);
   m.def("p2p_scaled_allreduce_add_rms_norm_fp8", &launch_p2p_scaled_allreduce_add_rms_norm_fp8);
+  m.def("dma_scaled_allreduce_add_rms_norm_fp8", &launch_dma_scaled_allreduce_add_rms_norm_fp8,
+        "Host-SHM TP2: copy-engine staged scaled AllReduce + add + RMSNorm + FP8");
+  m.def("dma_recv_start", &launch_dma_recv_start);
+  m.def("dma_push_chunk", &launch_dma_push_chunk);
+  m.def("dma_reduce_finish", &launch_dma_reduce_finish);
+  m.def("ag_push", &launch_ag_push);
+  m.def("ag_wait", &launch_ag_wait);
+  m.def("ag_release", &launch_ag_release);
+  m.def("slab_view", &slab_view);
   m.def("p2p_bcast_bf16", &launch_p2p_bcast_bf16);
   m.def("p2p_gather_half_bf16", &launch_p2p_gather_half_bf16);
   m.def("p2p_gather_draft_f32", &launch_p2p_gather_draft_f32);

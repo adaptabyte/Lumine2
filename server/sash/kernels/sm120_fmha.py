@@ -148,6 +148,8 @@ def _source_sha256() -> str:
     for path in sorted((Path(__file__).resolve(), root / "sm120_fmha_prefill_fp8_tma.py")):
         sha.update(path.name.encode())
         sha.update(path.read_bytes())
+    # The MMA instruction is chosen from SM120_FMHA_BS_MMA at import time.
+    sha.update(("SM120_FMHA_BS_MMA=" + os.environ.get("SM120_FMHA_BS_MMA", "1")).encode())
     return sha.hexdigest()
 
 

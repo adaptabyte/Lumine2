@@ -6,6 +6,7 @@ Replaces scattered `_is_sm90_device`, `_IS_SM90`, and ad-hoc capability caches.
 """
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from sash import config
 import torch
@@ -175,7 +176,7 @@ def resolve_arch_profile(
         gdn_bv=8 if is_90 else 16,
         draft_block_h=256 if is_90 else 128,
         draft_use_fp16=is_90,
-        vit_attn_mode="sm90_split96_wgmma" if is_90 else "fa_varlen",
+        vit_attn_mode=(env or os.environ).get("VIT_ATTN_MODE") or ("sm90_split96_wgmma" if is_90 else "fa_varlen"),
         unified_decode_graph=config.get_bool("UNIFIED_DECODE_GRAPH", is_90 or tp_size == 2, environ=env),
         fused_fp8_decode=config.get_bool("FUSED_FP8_DECODE", is_90, environ=env),
         vit_fp8_opt=config.get_bool("VIT_FP8_OPT", is_90, environ=env),

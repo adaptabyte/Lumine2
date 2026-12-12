@@ -75,6 +75,7 @@ Constraints:
   ``head_dim == 256`` and ``q_tile == kv_tile == 128``, and 2 otherwise
 """
 
+import os
 from functools import partial
 from types import SimpleNamespace
 from typing import Type
@@ -200,6 +201,24 @@ def nvvm_threadquad_reduction_sum_full(val: cutlass.Float32) -> cutlass.Float32:
     return val
 
 
+_MMA_PTX_LEGACY = (
+    "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32"
+    " {$0,$1,$2,$3}, {$4,$5,$6,$7}, {$8,$9}, {$10,$11,$12,$13};"
+)
+_MMA_PTX_BLOCK_SCALED = (
+    "{\n.reg .b32 bs_one;\nmov.b32 bs_one, 127;\n"
+    "mma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale.scale_vec::1X"
+    ".f32.e4m3.e4m3.f32.ue8m0"
+    " {$0,$1,$2,$3}, {$4,$5,$6,$7}, {$8,$9}, {$10,$11,$12,$13},"
+    " bs_one, {0, 0}, bs_one, {0, 0};\n}"
+)
+_MMA_PTX = (
+    _MMA_PTX_LEGACY
+    if os.environ.get("SM120_FMHA_BS_MMA", "1").lower() in ("0", "false", "off", "no")
+    else _MMA_PTX_BLOCK_SCALED
+)
+
+
 @cute.jit
 def ptx_mma_m16n8k32_f32(
     a0: cutlass.Int32,
@@ -214,12 +233,16 @@ def ptx_mma_m16n8k32_f32(
     c3: cutlass.Float32,
     ab_dtype: cutlass.Constexpr[Type[cutlass.Numeric]],
 ) -> tuple[cutlass.Float32, cutlass.Float32, cutlass.Float32, cutlass.Float32]:
-    """``mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32``."""
+    """``mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32``.
+
+    On SM120 GeForce parts that Ada-style FP8 MMA accumulates in FP32 at half rate,
+    while the block-scaled ``kind::mxf8f6f4`` form runs at full rate.  With a unit
+    E8M0 scale (127 == 2^0) for A and B it computes the same product.
+    SM120_FMHA_BS_MMA=0 restores the legacy instruction."""
     if cutlass.const_expr(ab_dtype != cutlass.Float8E4M3FN):
         raise TypeError(f"Invalid A/B dtype: {ab_dtype}")
     return cute.arch.inline_ptx(
-        "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32"
-        " {$0,$1,$2,$3}, {$4,$5,$6,$7}, {$8,$9}, {$10,$11,$12,$13};",
+        _MMA_PTX,
         write_only_types=[
             cutlass.Float32,
             cutlass.Float32,

@@ -15,6 +15,7 @@ Standardized methods:
   5. `snapshot_state(ex, seq_len)` & `restore_state(ex, snap)`
 """
 from __future__ import annotations
+import os
 
 import torch
 from sash.kernels.arch_profile import ArchProfile
@@ -286,9 +287,14 @@ class PagedFP8Backend(KVCacheBackend):
             ex._pf_cu_q[1] = T
             ex.kv_seqlens.fill_(end)
             if self.uses_sm120_prefill:
+                # Pack the Q heads that share a K/V head into one Q tile: the split
+                # bounds below already assume it, and without it T=520 needs 5 Q tiles
+                # per head (40 CTAs, two waves on 36 SMs) instead of 34 CTAs.
+                ex._pf_gqa = (ex._pkv_gqa_pack(self.q_heads, self.kv_heads, 128)
+                              if os.environ.get("SM120_FMHA_GQA_PACK", "1") != "0" else 1)
                 b = ex._pkv_split_bounds(
                     [T], [end], self.q_heads, True, _pkv.PAGE_SIZE,
-                    ex._sm_count, 0, 1 << 30, ex._pkv_gqa_pack(self.q_heads, self.kv_heads, 128),
+                    ex._sm_count, 0, 1 << 30, ex._pf_gqa,
                 )
                 nt = (end + _pkv.PAGE_SIZE - 1) // _pkv.PAGE_SIZE
                 pts = b[0] if b is not None else [0, nt]
@@ -313,6 +319,7 @@ class PagedFP8Backend(KVCacheBackend):
                 qf, kc, vc, o, block_tables=ex.kv_block_tables,
                 seqlens_kv=ex.kv_seqlens, cu_seqlens_q=ex._pf_cu_q, is_causal=True,
                 sm_scale=self.sm_scale, max_seqlen_q=T, kv_tile_ranges=ex._pf_ranges, lse=lse,
+                gqa_pack_size=ex._pf_gqa,
             )
             return o.unsqueeze(0) if nc == 1 else _pkv.merge_split_kv(o, lse, T, nc)
         if self.uses_triton_fp8_prefill:

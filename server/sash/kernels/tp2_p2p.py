@@ -64,7 +64,26 @@ _OFF_CTRL_FLAGS = _OFF_BULK_FLAGS + _SZ_BULK_FLAGS
 _SZ_CTRL_FLAGS = _align256(2 * _NUM_CTRL_CH * 8)                     # 256 B
 _OFF_ACK_FLAGS = _OFF_CTRL_FLAGS + _SZ_CTRL_FLAGS
 _SZ_ACK_FLAGS = _align256(2 * _NUM_CTRL_CH * 8)                      # 256 B
-_IPC_SLAB_NBYTES = _OFF_ACK_FLAGS + _SZ_ACK_FLAGS
+# Copy-engine staged prefill AllReduce (host-SHM transport only): own receive
+# slots and per-chunk sequence flags, independent of the per-row bulk protocol.
+_DMA_MAX_CHUNKS = 64
+_OFF_DMA_RECV = _align256(_OFF_ACK_FLAGS + _SZ_ACK_FLAGS)
+_SZ_DMA_RECV_SLOT = _BULK_MAX_ROWS * _RECV_MAX_D * 2                  # 16 MiB
+_SZ_DMA_RECV = 2 * _SZ_DMA_RECV_SLOT
+_OFF_DMA_FLAGS = _OFF_DMA_RECV + _SZ_DMA_RECV
+_SZ_DMA_FLAGS = _align256(2 * _DMA_MAX_CHUNKS * 8)                   # 1,024 B
+# All-gather of the row-parallel o_proj / out_proj input (p2p transport): FP8 rows,
+# FP32 row scales and a flag per slot.  Two slots: the next push into a slot is
+# issued after this rank waited for the peer's following push, which the peer
+# makes only after it has consumed the slot.
+_AG_MAX_K = 2048
+_SZ_AG_DATA_SLOT = _align256(_BULK_MAX_ROWS * _AG_MAX_K)              # 4 MiB
+_SZ_AG_SCALE_SLOT = _align256(_BULK_MAX_ROWS * 4)                     # 8 KiB
+_OFF_AG_DATA = _align256(_OFF_DMA_FLAGS + _SZ_DMA_FLAGS)
+_OFF_AG_SCALE = _OFF_AG_DATA + 2 * _SZ_AG_DATA_SLOT
+_OFF_AG_FLAGS = _OFF_AG_SCALE + 2 * _SZ_AG_SCALE_SLOT
+_SZ_AG_FLAGS = _align256(2 * 8)
+_IPC_SLAB_NBYTES = _OFF_AG_FLAGS + _SZ_AG_FLAGS
 
 _OFF_DECODE_SEQ = 0
 _SZ_DECODE_SEQ = _align256(_DECODE_MAX_ROWS * 8)                     # 256 B
@@ -308,6 +327,32 @@ def load_p2p_ext():
     return _EXT_MOD
 
 
+class RowParInput:
+    """Input of a row-parallel projection (o_proj / out_proj) handed to the TP2 context
+    so it can all-gather the FP8 input rows instead of all-reducing the output."""
+    __slots__ = ("a", "sa", "w", "ws", "w_peer", "ws_peer")
+
+    def __init__(self, a, sa, w, ws, w_peer, ws_peer):
+        self.a, self.sa, self.w, self.ws, self.w_peer, self.ws_peer = a, sa, w, ws, w_peer, ws_peer
+
+
+class DeferredRawMM:
+    """A row-parallel FP8 GEMM whose fp32 output feeds a scaled all-reduce.
+
+    Handed to TP2Context.scaled_allreduce_add_rms_norm_fp8 instead of the GEMM output,
+    so the host-SHM DMA path can compute it in row chunks and ship each chunk while
+    the next one is computed. `mm(a_rows)` must return the fp32 product for those rows.
+    """
+    __slots__ = ("a", "mm")
+
+    def __init__(self, a: torch.Tensor, mm):
+        self.a = a
+        self.mm = mm
+
+    def materialize(self) -> torch.Tensor:
+        return self.mm(self.a)
+
+
 class TP2Context:
     """Per-rank TP2 IPC buffer context (NVLink P2P or zero-copy mapped host SHM) and fused launchers."""
 
@@ -344,6 +389,23 @@ class TP2Context:
         self._shm_mmap: mmap.mmap | None = None
         self._shm_host_addr = 0
         self.ext = load_p2p_ext()
+        # Copy-engine staged prefill AllReduce for host SHM (TP2_DMA_ALLREDUCE=0 disables).
+        # Over p2p the copy engine writes straight into the peer's device slab.
+        self._dma_enabled = transport in ("shm", "p2p") and os.environ.get("TP2_DMA_ALLREDUCE", "1") != "0"
+        self._dma_chunk_rows = max(1, int(os.environ.get("TP2_DMA_CHUNK_ROWS", "128")))
+        self._dma_seq = 0
+        self._dma_stage: torch.Tensor | None = None
+        self._dma_seq_dev: torch.Tensor | None = None
+        # Pull the peer partial into device memory with the second copy engine
+        # (TP2_DMA_H2D=0 reads it from host memory inside the reduce kernel instead).
+        self._dma_h2d = transport == "shm" and os.environ.get("TP2_DMA_H2D", "1") != "0"
+        self._dma_recv_dev: torch.Tensor | None = None
+        # Overlap the row-parallel GEMM with its all-reduce (TP2_DMA_OVERLAP=0 disables).
+        self._dma_overlap = os.environ.get("TP2_DMA_OVERLAP", "1") != "0"
+        self._ag_enabled = transport == "p2p" and os.environ.get("TP2_AG_ROWPAR", "1") != "0"
+        self._ag_seq = 0
+        self._ag_seq_src: torch.Tensor | None = None
+        self._ag_ones: torch.Tensor | None = None
 
         torch.cuda.set_device(device_idx)
         self._local_seq_ptr = int(self.ext.alloc_raw_device(_LOCAL_SEQ_NBYTES))
@@ -594,6 +656,85 @@ class TP2Context:
         )
         return x_io
 
+    def can_overlap_gemm_allreduce(self, M: int, D: int) -> bool:
+        return (self._dma_enabled and self._dma_overlap
+                and 0 < M <= _BULK_MAX_ROWS and D <= _RECV_MAX_D
+                and -(-M // self._dma_chunk_rows) <= _DMA_MAX_CHUNKS
+                and not torch.cuda.is_current_stream_capturing())
+
+    def ag_rowpar_ok(self, M: int, K: int) -> bool:
+        return (self._ag_enabled and 64 <= M <= _BULK_MAX_ROWS and K <= _AG_MAX_K
+                and not torch.cuda.is_current_stream_capturing())
+
+    def ag_rowpar_add_rms_norm_fp8(self, rp: "RowParInput", x_io: torch.Tensor, norm_w: torch.Tensor,
+                                    eps: float = 1e-6):
+        """Row-parallel projection + residual add + Gemma RMSNorm + FP8 quant, with the
+        input rows all-gathered: push this rank's FP8 rows to the peer, multiply them by
+        the local K-half while the copy engine works, then multiply the peer's rows by
+        the peer's K-half (held locally) and add in FP32.  The sum is the same on both
+        ranks (FP32 addition commutes), then x += bf16(sum) -> RMSNorm -> FP8."""
+        from sash.kernels.kernels import fused_add_rms_norm_fp8_scaled
+        from sash.kernels.sm120_bs_gemm import bs_fp8_gemm
+        self._require_attached()
+        K = rp.a.shape[-1]
+        a = rp.a.reshape(-1, K).contiguous()
+        M = a.shape[0]
+        sa = rp.sa.reshape(-1).contiguous()
+        dev = a.device
+        if self._ag_seq_src is None:
+            self._ag_seq_src = torch.zeros(2, dtype=torch.int64, device=dev)
+            self._ag_ones = torch.ones(max(_BULK_MAX_ROWS, 8192), dtype=torch.float32, device=dev)
+        self._ag_seq += 1
+        seq = self._ag_seq
+        slot = seq & 1
+        data_off = _OFF_AG_DATA + slot * _SZ_AG_DATA_SLOT
+        scale_off = _OFF_AG_SCALE + slot * _SZ_AG_SCALE_SLOT
+        flag_off = _OFF_AG_FLAGS + slot * 8
+        self.ext.ag_push(a, sa, self._ag_seq_src[slot:slot + 1],
+                         self._peer_slab_ptr + data_off, self._peer_slab_ptr + scale_off,
+                         self._peer_slab_ptr + flag_off, seq)
+        y = bs_fp8_gemm(a, rp.w, sa, rp.ws, out_dtype=torch.float32)
+        self.ext.ag_wait(self._local_slab_ptr + flag_off, seq)
+        a_peer = self.ext.slab_view(self._local_slab_ptr + data_off, [M, K], a)
+        sa_peer = self.ext.slab_view(self._local_slab_ptr + scale_off, [M], sa)
+        y = bs_fp8_gemm(a_peer, rp.w_peer, sa_peer, rp.ws_peer, out_dtype=torch.float32, accum=y)
+        self.ext.ag_release()
+        N = y.shape[1]
+        return fused_add_rms_norm_fp8_scaled(x_io, y, self._ag_ones[:M], self._ag_ones[:N], norm_w, eps)
+
+    def _dma_buffers(self, device) -> None:
+        if self._dma_stage is None:
+            self._dma_stage = torch.empty((_BULK_MAX_ROWS, _RECV_MAX_D), dtype=torch.bfloat16, device=device)
+            self._dma_seq_dev = torch.zeros(_DMA_MAX_CHUNKS, dtype=torch.int64, device=device)
+            self._dma_recv_dev = (torch.empty_like(self._dma_stage) if self._dma_h2d
+                                  else torch.empty(0, dtype=torch.bfloat16, device=device))
+
+    def _dma_gemm_allreduce_add_rms_norm_fp8(self, dmm: DeferredRawMM, scale_a, scale_b, x_io, norm_w, eps):
+        orig_shape = x_io.shape
+        D = orig_shape[-1]
+        M = x_io.numel() // D
+        a2d = dmm.a.reshape(M, -1)
+        sa_c = scale_a.reshape(-1).contiguous()
+        sb_c = scale_b.reshape(-1).contiguous()
+        out_fp8 = torch.empty(orig_shape, dtype=torch.float8_e4m3fn, device=x_io.device)
+        out_sc = torch.empty((M, 1), dtype=torch.float32, device=x_io.device)
+        self._dma_buffers(x_io.device)
+        self._dma_seq += 1
+        slot = self._dma_seq & 1
+        recv_off = _OFF_DMA_RECV + slot * _SZ_DMA_RECV_SLOT
+        flags_off = _OFF_DMA_FLAGS + slot * _DMA_MAX_CHUNKS * 8
+        cr = self._dma_chunk_rows
+        self.ext.dma_recv_start()
+        for k, r0 in enumerate(range(0, M, cr)):
+            raw_k = dmm.mm(a2d[r0:r0 + cr])
+            self.ext.dma_push_chunk(raw_k, sa_c, sb_c, self._dma_stage, self._dma_seq_dev,
+                                    self._peer_slab_ptr + recv_off, self._peer_slab_ptr + flags_off,
+                                    self._dma_seq, k, r0)
+        self.ext.dma_reduce_finish(x_io, norm_w, out_fp8, out_sc, self._dma_stage, self._dma_recv_dev,
+                                   self._local_slab_ptr + recv_off, self._local_slab_ptr + flags_off,
+                                   self._dma_seq, cr, float(eps))
+        return out_fp8, out_sc
+
     def scaled_allreduce_add_rms_norm_fp8(
         self,
         raw_f32: torch.Tensor,
@@ -607,6 +748,11 @@ class TP2Context:
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Fused Prefill: scale FP32 GEMM output -> BF16 P2P AllReduce -> x+=sum -> Gemma RMSNorm -> FP8."""
         self._require_attached()
+        if isinstance(raw_f32, DeferredRawMM):
+            M_ = x_io.numel() // x_io.shape[-1]
+            if channel == "bulk" and self.can_overlap_gemm_allreduce(M_, x_io.shape[-1]):
+                return self._dma_gemm_allreduce_add_rms_norm_fp8(raw_f32, scale_a, scale_b, x_io, norm_w, eps)
+            raw_f32 = raw_f32.materialize()
         recv_off, flags_off, seq_off, max_rows, flag_stride = _BF16_CHANNELS[channel]
         orig_shape = x_io.shape
         D = orig_shape[-1]
@@ -620,6 +766,25 @@ class TP2Context:
             sb_c = sb_c.contiguous()
         out_fp8 = torch.empty(orig_shape, dtype=torch.float8_e4m3fn, device=x_io.device)
         out_sc = torch.empty((M, 1), dtype=torch.float32, device=x_io.device)
+        if (self._dma_enabled and channel == "bulk" and 0 < M <= _BULK_MAX_ROWS and D <= _RECV_MAX_D
+                and -(-M // self._dma_chunk_rows) <= _DMA_MAX_CHUNKS
+                and not torch.cuda.is_current_stream_capturing()):
+            self._dma_buffers(x_io.device)
+            self._dma_seq += 1
+            slot = self._dma_seq & 1
+            recv_off = _OFF_DMA_RECV + slot * _SZ_DMA_RECV_SLOT
+            flags_off = _OFF_DMA_FLAGS + slot * _DMA_MAX_CHUNKS * 8
+            self.ext.dma_scaled_allreduce_add_rms_norm_fp8(
+                raw_c, sa_c, sb_c, x_io, norm_w, out_fp8, out_sc,
+                self._dma_stage, self._dma_seq_dev,
+                self._peer_slab_ptr + recv_off,
+                self._local_slab_ptr + recv_off,
+                self._peer_slab_ptr + flags_off,
+                self._local_slab_ptr + flags_off,
+                self._dma_seq, self._dma_chunk_rows, float(eps),
+                self._dma_recv_dev,
+            )
+            return out_fp8, out_sc
         sf = self.strict_fence if strict_fence is None else bool(strict_fence)
         self.ext.p2p_scaled_allreduce_add_rms_norm_fp8(
             raw_c, sa_c, sb_c, x_io, norm_w, out_fp8, out_sc,
