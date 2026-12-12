@@ -1958,6 +1958,16 @@ def _stream_chat_sync(
 app = FastAPI()
 
 
+def _metric_value(value):
+    """A JSON scalar for the per-request _metrics (tensors and numpy numbers become floats)."""
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
 @app.post("/v1/chat/completions")
 async def chat_completions(request: Request):
     t_parse = time.perf_counter()
@@ -2101,6 +2111,7 @@ async def chat_completions(request: Request):
                     req_pos_after  = _state.req.pos
                     rope_pos_after = _state.req.rope_pos
                     kv_after       = req_pos_after if defer_compact else _executor.kv_seq.item()
+                    extras_local["kv_after"] = kv_after
                     _mtp_cpu_now   = getattr(_executor, "_mtp_seq_cpu", None)
                     mtp_seq_after  = _mtp_cpu_now if (defer_compact and _mtp_cpu_now is not None) else _executor.mtp_seq.item()
                     sys_prefix_now = _state.system_prefix
@@ -2246,6 +2257,15 @@ async def chat_completions(request: Request):
         "_latency_ms": round(total_ms, 1),
         "_gpu_wall_ms": extras.get("gpu_wall_ms", 0.0),
     }
+    # Per-request engine metrics for clients that show where each step's time
+    # goes (lumine2_client.console); OpenAI-compatible clients ignore them.
+    response_body["_metrics"] = {
+        key: _metric_value(extras.get(key)) for key in (
+            "preprocess_ms", "prefill_ms", "decode_ms", "gpu_wall_ms", "n_prefill_tok", "n_image_tok",
+            "n_generated", "decode_steps", "accept_rate", "started_thinking", "forced_thinking",
+            "steps_since_thinking", "kv_after")
+    }
+    response_body["_metrics"]["kv"] = response_body["_metrics"].pop("kv_after")
     if action_only and extras.get("decoder_policy") is not None:
         response_body["decoder_policy"] = extras["decoder_policy"]
     if include_ctx and _reasoning:
