@@ -14,7 +14,7 @@ sys.path.insert(0, str(ROOT))
 
 import numpy as np
 
-from lumine2_client.console.app import host_allowed, response_step
+from lumine2_client.console.app import Hub, LogTee, host_allowed, response_step
 from lumine2_client.env.action_continuity import ContinuitySettings
 
 REPLY = ("<|action_start|>12 -4 0<|action_sep|> W<|action_sep|> W<|action_sep|> W Shift"
@@ -134,6 +134,36 @@ class ConsoleControlTests(unittest.TestCase):
             self.assertTrue(self.wait_until(lambda: model.requests >= 1))
             stop.set()
             thread.join(5)
+
+
+class FrozenTerminal:
+    """A Windows console with text selected: every write waits until Esc."""
+
+    def __init__(self):
+        self.released = threading.Event()
+        self.text = []
+
+    def write(self, text):
+        self.released.wait()
+        self.text.append(text)
+
+    def flush(self):
+        self.released.wait()
+
+
+class ConsoleOutputTests(unittest.TestCase):
+    def test_a_frozen_terminal_does_not_stall_the_agent(self):
+        terminal, hub = FrozenTerminal(), Hub()
+        tee = LogTee(terminal, hub)
+        started = time.perf_counter()
+        print("Instruction: explore", file=tee, flush=True)
+        self.assertLess(time.perf_counter() - started, 0.5)
+        self.assertEqual(hub.snapshot()["logs"][-1]["text"], "Instruction: explore")
+        terminal.released.set()  # Esc: the terminal catches up
+        deadline = time.time() + 2
+        while not terminal.text and time.time() < deadline:
+            time.sleep(0.01)
+        self.assertEqual("".join(terminal.text), "Instruction: explore\n")
 
 
 class ConsoleHostTests(unittest.TestCase):
