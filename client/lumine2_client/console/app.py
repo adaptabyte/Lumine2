@@ -34,6 +34,7 @@ SETTINGS_PATH = CLIENT_ROOT / "console.json"
 DEFAULT_PORT = 8790
 FRAME_SIZES = ("640x360", "864x480", "960x540", "1280x720")
 MOUSE_PAUSE_MS = 750
+SERVER_HELP_MAX = 1500  # characters of "how to start the server" notes shown in How to Start
 MAX_STEPS = 600
 MAX_LOGS = 500
 RECENT_FRAMES = 48
@@ -60,7 +61,7 @@ def _default_game(games):
 
 def load_settings(games):
     settings = {"server_url": "", "game": _default_game(games), "frame_size": "960x540",
-                "mouse_pause": False, "instruction": "", "recent": []}
+                "mouse_pause": False, "instruction": "", "recent": [], "server_help": ""}
     try:
         stored = json.loads(SETTINGS_PATH.read_text(encoding="utf-8"))
         if isinstance(stored, dict):
@@ -71,6 +72,8 @@ def load_settings(games):
         settings["game"] = _default_game(games)
     if settings["frame_size"] not in FRAME_SIZES:
         settings["frame_size"] = "960x540"
+    if not isinstance(settings["server_help"], str):
+        settings["server_help"] = ""
     return settings
 
 
@@ -1020,6 +1023,13 @@ class Handler(BaseHTTPRequestHandler):
             changes["mouse_pause"] = bool(body["mouse_pause"])
         if "instruction" in body:
             changes["instruction"] = str(body["instruction"] or "").strip()
+        if "server_help" in body:
+            # Notes on how this setup starts the model server (a launcher page, a
+            # command): local to this PC, shown as step 1 of How to Start.
+            text = str(body["server_help"] or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+            if len(text) > SERVER_HELP_MAX:
+                raise ConsoleError(f"Keep the server notes under {SERVER_HELP_MAX} characters.", 400)
+            changes["server_help"] = text
         settings.update(changes)
         save_settings(settings)
         self.console.hub.publish("settings", session.public_settings())
