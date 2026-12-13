@@ -308,17 +308,20 @@ button.row:active, .tap:active { background: var(--fill); }
   position: relative; z-index: 1; font-size: 13px; font-weight: 500; letter-spacing: -0.006em; border-radius: 7px;
   color: var(--label); transition: font-weight 0.2s;
 }
-.segmented button[aria-selected="true"] { font-weight: 600; }
+.segmented button[aria-selected="true"], .segmented button[aria-checked="true"] { font-weight: 600; }
 .segmented button + button::before {
   content: ""; position: absolute; left: 0; top: 9px; bottom: 9px; width: 1px; background: var(--fill-3); transition: opacity 0.2s;
 }
-.segmented button[aria-selected="true"]::before, .segmented button[aria-selected="true"] + button::before { opacity: 0; }
+.segmented button[aria-selected="true"]::before, .segmented button[aria-selected="true"] + button::before,
+.segmented button[aria-checked="true"]::before, .segmented button[aria-checked="true"] + button::before { opacity: 0; }
 .seg-thumb {
   position: absolute; z-index: 0; top: 2px; bottom: 2px; left: 2px; border-radius: 7px;
   background: var(--thumb); box-shadow: var(--thumb-shadow), 0 0 0 0.5px rgba(0, 0, 0, 0.04);
   transition: transform 0.3s var(--ease), width 0.3s var(--ease);
 }
 .segmented.small { height: 32px; }
+.segmented button:disabled { color: var(--label-2); }
+.segmented button[aria-checked="true"]:disabled { color: var(--label); }
 
 /* Tabs ------------------------------------------------------------------------------- */
 .tab-panel { display: flex; flex-direction: column; gap: 16px; animation: fade 0.2s; }
