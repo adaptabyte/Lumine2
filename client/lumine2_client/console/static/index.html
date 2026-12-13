@@ -35,6 +35,7 @@
   <symbol id="i-bubble" viewBox="0 0 24 24"><path fill="currentColor" d="M12 3c5 0 9 3.4 9 7.7s-4 7.7-9 7.7c-.9 0-1.8-.1-2.6-.3L5 20.4c-.5.3-1.1-.2-.9-.8l1-3.2C3.8 15 3 13 3 10.7 3 6.4 7 3 12 3z"/></symbol>
   <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.2" fill="none" stroke="currentColor" stroke-width="1.7"/><circle cx="12" cy="7.7" r="1.25" fill="currentColor"/><path stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M12 11v5.8"/></symbol>
   <symbol id="i-plus" viewBox="0 0 24 24"><path stroke="currentColor" stroke-width="2.2" stroke-linecap="round" d="M12 5v14M5 12h14"/></symbol>
+  <symbol id="i-help" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.2" fill="none" stroke="currentColor" stroke-width="1.7"/><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M9.4 9.4a2.7 2.7 0 0 1 5.2 1c0 1.8-2.6 2.3-2.6 3.9"/><circle cx="12" cy="17.2" r="1.25" fill="currentColor"/></symbol>
   <symbol id="i-list" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M9 6h11M9 12h11M9 18h11"/><circle cx="4.5" cy="6" r="1.4" fill="currentColor"/><circle cx="4.5" cy="12" r="1.4" fill="currentColor"/><circle cx="4.5" cy="18" r="1.4" fill="currentColor"/></symbol>
 </svg>
 
@@ -42,6 +43,7 @@
   <div class="navbar-inner">
     <span class="navbar-title"><span id="navTitle">Lumine</span><span class="status-icon" id="navStatus" aria-hidden="true"></span></span>
     <div class="navbar-right">
+      <button class="nav-icon" id="helpBtn" aria-label="How to Start"><svg><use href="#i-help"/></svg></button>
       <button class="nav-icon" id="settingsBtn" aria-label="Settings"><svg><use href="#i-gear"/></svg></button>
     </div>
   </div>
@@ -66,6 +68,7 @@
             <div class="vp-empty-icon"><svg><use href="#i-game"/></svg></div>
             <div class="vp-empty-title" id="vpEmptyTitle">Not running</div>
             <div class="vp-empty-sub" id="vpEmptySub">Open the game on your PC, then press Start.</div>
+            <button class="vp-help glass" id="vpHelp" hidden><svg><use href="#i-help"/></svg>How to Start</button>
           </div>
           <div class="vp-top" id="vpTop" hidden>
             <div class="chip-group"><span class="glass glass-chip tabular" id="chipStep">Step —</span></div>
@@ -170,6 +173,12 @@
       <div class="group-footer" id="serverNote">Leave empty to use MODEL_API_URL from .env.</div>
     </section>
     <section>
+      <div class="group-header">Starting the server</div>
+      <div class="list"><textarea class="field" id="serverHelpInput" rows="3" maxlength="1500" aria-label="How to start the model server"
+        placeholder="How you start the model server: the page to open and what to press there"></textarea></div>
+      <div class="group-footer">Shown as step 1 of How to Start, with links you can tap. Saved on this PC.</div>
+    </section>
+    <section>
       <div class="group-header">Game</div>
       <div class="list" id="gameList"></div>
       <div class="group-footer">Add any PC game by naming it and listing its keys. Tap <span class="inline-icon"><svg><use href="#i-info"/></svg></span> to see or change a game's controls.</div>
@@ -257,6 +266,66 @@
     <section id="promptResetSection" hidden>
       <div class="list"><button class="row tap destructive" id="promptReset"><span class="row-label">Restore Original Prompt</span></button></div>
       <div class="group-footer" id="promptPath"></div>
+    </section>
+  </div>
+</div>
+
+<div class="sheet" id="helpSheet" role="dialog" aria-modal="true" aria-labelledby="helpTitle" hidden>
+  <div class="grabber"></div>
+  <div class="sheet-head">
+    <span class="left"></span>
+    <h2 id="helpTitle">How to Start</h2>
+    <button class="bar-btn strong right" data-close>Done</button>
+  </div>
+  <div class="sheet-body">
+    <section>
+      <div class="list">
+        <div class="howto-step">
+          <span class="howto-num">1</span>
+          <div class="howto-body">
+            <div class="howto-title">Start the model server</div>
+            <div class="howto-text" id="helpServerText"></div>
+          </div>
+        </div>
+        <div class="row howto-health"><span class="row-label health" id="helpHealthRow"></span><button class="text-btn" id="helpCheckBtn">Check</button></div>
+        <div class="howto-step">
+          <span class="howto-num">2</span>
+          <div class="howto-body">
+            <div class="howto-title">Open the game on the PC</div>
+            <div class="howto-text">Go to a spot where you can play, out of menus and cutscenes. 1920×1080 with Windows display scaling at 100% works best.</div>
+          </div>
+        </div>
+        <div class="howto-step">
+          <span class="howto-num">3</span>
+          <div class="howto-body">
+            <div class="howto-title">Press Start</div>
+            <div class="howto-text">Check the task first: Lumine2 plays toward it on its own. It brings the game window to the front and begins a second later.</div>
+          </div>
+        </div>
+      </div>
+    </section>
+    <section>
+      <div class="group-header">While it plays</div>
+      <div class="list">
+        <div class="row howto-tip"><span class="row-label"><b>Pause</b> lets go of every key and keeps Lumine2’s memory. <b>Resume</b> carries on.</span></div>
+        <div class="row howto-tip"><span class="row-label"><b>Change Task</b> restarts it with a fresh memory.</span></div>
+        <div class="row howto-tip"><span class="row-label"><b>Ctrl+F12</b> on the PC stops it at once.</span></div>
+        <div class="row howto-tip"><span class="row-label"><b>Edit Game Prompt</b> steers how it plays. Keep frames at 540p so it stays quick.</span></div>
+      </div>
+    </section>
+    <section>
+      <div class="group-header">When you’re done</div>
+      <div class="list">
+        <div class="row howto-tip"><span class="row-label">Press <b>Stop</b>, then stop the model server the way you started it, so its GPUs are free for other work.</span></div>
+      </div>
+    </section>
+    <section>
+      <div class="group-header">If something’s wrong</div>
+      <div class="list">
+        <div class="row howto-tip"><span class="row-label">Server offline<span class="row-sub">The server isn’t running, or this PC can’t reach it. Start it, then tap Check above.</span></span></div>
+        <div class="row howto-tip"><span class="row-label">Console offline<span class="row-sub">This page lost the console on the PC. Run console.cmd there again.</span></span></div>
+        <div class="row howto-tip"><span class="row-label">Stopped with an error<span class="row-sub">The message under the picture says why; the Log tab has the details.</span></span></div>
+      </div>
     </section>
   </div>
 </div>
