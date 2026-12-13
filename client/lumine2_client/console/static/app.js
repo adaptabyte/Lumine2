@@ -1086,7 +1086,7 @@ function renderSettings() {
     const on = game === settings.game;
     const editable = info[game] && info[game].editable;
     return el("div", { class: "row game-row" },
-      el("button", { class: "game-pick", role: "radio", "aria-checked": on, disabled: running,
+      el("button", { class: "game-pick", role: "radio", "aria-checked": String(on), disabled: running,
         onclick: () => saveSettings({ game }) },
       el("span", { class: "row-label" }, name, lang ? el("span", { class: "row-sub", text: lang }) : null),
       on ? icon("check", "check") : null),
@@ -1097,15 +1097,18 @@ function renderSettings() {
   const labels = { "640x360": "360p", "864x480": "480p", "960x540": "540p", "1280x720": "720p" };
   seg.querySelectorAll("button").forEach((b) => b.remove());
   for (const size of settings.frame_sizes || []) {
-    seg.append(el("button", { role: "radio", "aria-checked": size === settings.frame_size, "aria-label": size.replace("x", " by "),
+    seg.append(el("button", { role: "radio", "aria-checked": String(size === settings.frame_size), "aria-label": size.replace("x", " by "),
       disabled: running, onclick: () => saveSettings({ frame_size: size }) }, labels[size] || size));
   }
   requestAnimationFrame(() => moveThumb(seg));
+  $("sizeNote").textContent = running
+    ? "Locked while the agent runs: Stop it, pick a size, then Start again. 960×540 keeps most steps under 200 ms."
+    : "What the model sees. Smaller frames are faster; 960×540 keeps most steps under 200 ms.";
   $("mouseToggle").checked = !!settings.mouse_pause;
   $("mouseToggle").disabled = running;
   const about = [];
   if (S.session && S.session.demo) about.push("Demo mode: frames are replayed, no input is sent.");
-  if (running) about.push("Settings apply to the next run.");
+  if (running) about.push("Stop the agent to change the game, frame size or mouse setting. Pause keeps them as they are.");
   if (S.session && S.session.log_path) about.push(`Execution log: ${S.session.log_path}`);
   $("aboutNote").textContent = about.join(" ");
   const notes = $("serverHelpInput");
@@ -1595,6 +1598,8 @@ function openSheet(sheet) {
   sheet.hidden = false;
   sheet.style.transform = "";
   document.body.classList.add("sheet-open");
+  // A segmented control measured while its sheet was hidden has a zero-width thumb.
+  sheet.querySelectorAll(".segmented").forEach(moveThumb);
   requestAnimationFrame(() => requestAnimationFrame(() => {
     scrim.classList.add("open");
     sheet.classList.add("open");
