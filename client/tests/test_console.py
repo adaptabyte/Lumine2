@@ -235,6 +235,19 @@ class ConsolePromptApiTests(unittest.TestCase):
         self.assertFalse(restored["prompt"]["edited"])
         self.assertEqual(restored["prompt"]["text"], prompt["original"])
 
+    def test_server_notes_are_saved_for_how_to_start(self):
+        from lumine2_client.cli import list_games
+        from lumine2_client.console import app
+
+        notes = "Open http://launcher:7880 \r\nand press Start on Lumine2. "
+        status, body = self.request("/api/settings", {"server_help": notes})
+        self.assertEqual(status, 200)
+        self.assertEqual(body["settings"]["server_help"], "Open http://launcher:7880 \nand press Start on Lumine2.")
+        self.assertEqual(app.load_settings(list_games())["server_help"], body["settings"]["server_help"])
+        status, body = self.request("/api/settings", {"server_help": "x" * (app.SERVER_HELP_MAX + 1)})
+        self.assertEqual(status, 400)
+        self.assertIn("under", body["error"])
+
     def test_bad_requests_are_refused(self):
         self.assertEqual(self.request("/api/prompt/no_such_game_en")[0], 404)
         self.assertEqual(self.request("/api/prompts/save", {"game": "../config", "text": "x"})[0], 400)

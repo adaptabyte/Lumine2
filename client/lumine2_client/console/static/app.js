@@ -157,7 +157,9 @@ function connect() {
 }
 
 document.addEventListener("visibilitychange", () => {
-  if (document.visibilityState === "visible" && (!source || source.readyState === EventSource.CLOSED)) connect();
+  if (document.visibilityState !== "visible") return;
+  if (!source || source.readyState === EventSource.CLOSED) connect();
+  else recheckServer();
 });
 
 function applySnapshot(data) {
@@ -173,6 +175,8 @@ function applySnapshot(data) {
   const last = S.steps[S.steps.length - 1];
   if (last) { showFrame(lastWithFrame()); }
   invalidate("all");
+  // The console checked the server when it started, possibly hours ago.
+  recheckServer();
 }
 
 function applySession(session) {
@@ -486,6 +490,7 @@ function renderLive() {
     $("vpEmptyTitle").textContent = title;
     $("vpEmptySub").textContent = sub;
   }
+  $("vpHelp").hidden = !(showEmpty && ["idle", "error", "offline"].includes(st));
   if (st !== "running") clearHud();
 }
 
@@ -1103,27 +1108,34 @@ function renderSettings() {
   if (running) about.push("Settings apply to the next run.");
   if (S.session && S.session.log_path) about.push(`Execution log: ${S.session.log_path}`);
   $("aboutNote").textContent = about.join(" ");
+  const notes = $("serverHelpInput");
+  if (document.activeElement !== notes) { notes.value = settings.server_help || ""; autosize(notes); }
+  renderHelpText();
 }
 
-function renderHealth() {
+// [class, children] for a row showing the model server's health.
+function healthView() {
   const h = S.health || {};
-  const row = $("healthRow");
   if (h.ok === true) {
     const bits = [h.reasoning === true ? "Reasoning mode" : h.reasoning === false ? "Instant mode" : null,
       h.tp_size ? `${h.tp_size} GPU${h.tp_size > 1 ? "s" : ""}` : null, h.gpu ? h.gpu.replace(/^NVIDIA\s+(GeForce\s+)?/, "") : null].filter(Boolean);
-    row.className = "row-label health ok";
-    row.replaceChildren(icon("checkcircle"), el("span", {}, `Connected · ${fmtMs(h.ms)}`, el("span", { class: "row-sub", text: bits.join(" · ") })));
-  } else if (h.ok === false) {
-    row.className = "row-label health bad";
-    row.replaceChildren(icon("xcircle"), el("span", {}, "Can't reach the server", el("span", { class: "row-sub", text: h.error || "" })));
-  } else if (h.skipped || active()) {
-    row.className = "row-label health ok";
-    row.replaceChildren(icon("checkcircle"), el("span", { text: "In use by the current run" }));
-  } else {
-    row.className = "row-label health";
-    row.replaceChildren(el("span", { class: "spinner" }), "Checking…");
+    return ["row-label health ok", [icon("checkcircle"), el("span", {}, `Connected · ${fmtMs(h.ms)}`, el("span", { class: "row-sub", text: bits.join(" · ") }))]];
+  }
+  if (h.ok === false) {
+    return ["row-label health bad", [icon("xcircle"), el("span", {}, "Can't reach the server", el("span", { class: "row-sub", text: h.error || "" }))]];
+  }
+  if (h.skipped || active()) return ["row-label health ok", [icon("checkcircle"), el("span", { text: "In use by the current run" })]];
+  return ["row-label health", [el("span", { class: "spinner" }), "Checking…"]];
+}
+
+function renderHealth() {
+  for (const id of ["healthRow", "helpHealthRow"]) {
+    const [cls, children] = healthView();
+    $(id).className = cls;
+    $(id).replaceChildren(...children);
   }
   $("testBtn").disabled = active();
+  $("helpCheckBtn").disabled = active();
 }
 
 async function saveSettings(changes) {
@@ -1134,23 +1146,78 @@ async function saveSettings(changes) {
   }
 }
 
-async function testServer() {
-  S.health = {};
-  invalidate("health");
+// QUIET keeps the last result on screen while it checks again, and keeps it
+// if the console itself can't be reached.
+async function testServer(quiet) {
+  if (S.checking) return;
+  S.checking = true;
+  if (!quiet) { S.health = {}; invalidate("health"); }
   try {
     const response = await fetch("/api/health");
     S.health = await response.json();
   } catch (err) {
-    S.health = { ok: false, error: err.message };
+    if (!quiet) S.health = { ok: false, error: err.message };
+  } finally {
+    S.checking = false;
   }
   invalidate("health", "status", "live");
 }
 
+// The server is often started after this page was opened (from a launcher on
+// another tab or device), so look again when the page comes back into view
+// and, while it is unreachable, every 15 s. Never during a run.
+function recheckServer() {
+  if (S.connected && !active() && document.visibilityState === "visible") testServer(true);
+}
+setInterval(() => { if (S.health && S.health.ok === false) recheckServer(); }, 15000);
+
 $("serverInput").addEventListener("change", (e) => saveSettings({ server_url: e.target.value }));
 $("serverInput").addEventListener("keydown", (e) => { if (e.key === "Enter") e.target.blur(); });
-$("testBtn").addEventListener("click", testServer);
+$("testBtn").addEventListener("click", () => testServer());
 $("mouseToggle").addEventListener("change", (e) => saveSettings({ mouse_pause: e.target.checked }));
-$("settingsBtn").addEventListener("click", () => { openSheet($("settingsSheet")); if (!active()) testServer(); });
+$("settingsBtn").addEventListener("click", () => {
+  openSheet($("settingsSheet"));
+  requestAnimationFrame(() => autosize($("serverHelpInput")));
+  if (!active()) testServer();
+});
+
+/* ---------------------------------------------------------------- how to start */
+
+// Text with its http(s) addresses as links that open in a new tab.
+function linkify(text) {
+  const out = [];
+  const re = /https?:\/\/[^\s<>"']+/g;
+  let last = 0, m;
+  while ((m = re.exec(text))) {
+    const url = m[0].replace(/[.,;:!?)\]]+$/, "");
+    if (m.index > last) out.push(text.slice(last, m.index));
+    out.push(el("a", { href: url, target: "_blank", rel: "noopener", text: url.replace(/^https?:\/\//, "").replace(/\/$/, "") }));
+    last = m.index + url.length;
+    re.lastIndex = last;
+  }
+  if (last < text.length) out.push(text.slice(last));
+  return out;
+}
+
+function renderHelpText() {
+  const notes = ((S.settings && S.settings.server_help) || "").trim();
+  $("helpServerText").replaceChildren(...(notes ? linkify(notes) : [
+    "Lumine2 needs its model server running before you press Start. The status at the top says Server offline until it answers. ",
+    "Write how you start yours in Settings under Starting the server, and it will show here.",
+  ]));
+}
+
+function openHelp() {
+  renderHelpText();
+  openSheet($("helpSheet"));
+  recheckServer();
+}
+
+$("helpBtn").addEventListener("click", openHelp);
+$("vpHelp").addEventListener("click", openHelp);
+$("helpCheckBtn").addEventListener("click", () => testServer());
+$("serverHelpInput").addEventListener("input", (e) => autosize(e.target));
+$("serverHelpInput").addEventListener("change", (e) => saveSettings({ server_help: e.target.value }));
 
 /* ---------------------------------------------------------------- games */
 
